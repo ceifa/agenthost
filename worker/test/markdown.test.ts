@@ -120,6 +120,38 @@ Same heading twice.
     expect(html).toContain('<div class="layout">');
   });
 
+  it("gives a lone document no sidebar, and a share with other pages one", () => {
+    const solo = renderDoc("docs", "README.md", "# Report", index(["README.md"]));
+    expect(solo).not.toContain('<nav class="sidebar">');
+    expect(solo).not.toContain('id="nav"');
+    expect(solo).toContain('<div class="layout">');
+
+    const multi = renderDoc("docs", "a.md", "# A", index(["a.md", "b.md"]));
+    expect(multi).toContain('<nav class="sidebar">');
+    expect(multi).toContain('<input type="checkbox" id="nav"');
+    expect(multi).toContain('<div class="layout has-nav">');
+
+    // a page the nav doesn't list still needs a way to the one it does
+    const unlisted = renderDoc("docs", "_draft.md", "# Draft", index(["README.md"]));
+    expect(unlisted).toContain('<nav class="sidebar">');
+  });
+
+  it("decides the entrance before anything renders", () => {
+    const html = renderDoc("docs", "README.md", "# Report", index(["README.md"]));
+    const head = html.slice(0, html.indexOf("</head>"));
+    // the guard that skips the entrance on a reload has to run ahead of first paint
+    expect(head).toMatch(/<script>[^<]*still[^<]*<\/script>$/);
+    expect(head).toContain("prefers-reduced-motion:no-preference");
+  });
+
+  // Regression: the outline's sticky column covers the top of the page and comes
+  // later in the document, so it sat over the source toggle and took its clicks.
+  it("keeps the page actions above the outline column", () => {
+    const html = renderDoc("docs", "README.md", doc, index(["README.md"]));
+    expect(html).toContain('<aside class="toc">');
+    expect(html).toMatch(/\.doc-actions\{[^}]*z-index:1/);
+  });
+
   it("links the neighbouring pages, and only the ones that exist", () => {
     const files = ["a.md", "b.md", "c.md"];
     const middle = renderDoc("docs", "b.md", "# B", index(files));
