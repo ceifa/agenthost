@@ -173,6 +173,29 @@ describe("serving I/O budgets", () => {
     await f.settle();
   });
 
+  it("loads navigation while a Markdown page is still streaming from R2", async () => {
+    const f = fixture({ "guide.md": "# Guide", "next.md": "# Next" });
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const readable = new ReadableStream<Uint8Array>({ start(controller) { source = controller; } });
+    const original = f.bucket.get.getMockImplementation()!;
+    f.bucket.get.mockImplementation(async (key, opts) => {
+      const obj = await original(key, opts);
+      return key === prefix + "guide.md" && obj ? { ...obj, body: readable } : obj;
+    });
+    const serving = f.request("/guide.md");
+    try {
+      await vi.waitFor(() => expect(f.bucket.list).toHaveBeenCalledOnce());
+    } finally {
+      source.enqueue(new TextEncoder().encode("# Guide"));
+      source.close();
+      await serving;
+    }
+    const html = await (await serving).text();
+    expect(html).toContain('<h1 id="guide">');
+    expect(html).toContain('href="/next.md"');
+    await f.settle();
+  });
+
   it("keeps raw Markdown separate from the rendered page", async () => {
     const f = fixture({ "README.md": "# Home" });
     await f.warm();
@@ -711,6 +734,7 @@ describe("shares without a page of their own", () => {
     expect(list).toContain('href="/data/b.csv?download"');
     // An upload not yet completed isn't part of the share.
     expect(list).not.toContain("late.bin");
+    expect(g.bucket.list).toHaveBeenCalledOnce();
     await g.settle();
   });
 
