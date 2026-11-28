@@ -7,7 +7,7 @@ import { AUTH_COOKIE_PREFIX, CACHE_MAX_BYTES, RENDER_VERSION, LIVE } from "./con
 import { sha256Hex, contentTypeFor, encodePath, shareUrl } from "./ids";
 import { checkAccessKey, type KeyLogin } from "./auth";
 import { committedFiles, getMeta, listAll, siteFileKey, sitePrefix, visitKey, type SiteMeta } from "./storage";
-import { renderDoc, homeDoc, loadDocIndexCached, readMarkdownSource, type DocIndex } from "./markdown";
+import { renderDoc, homeDoc, loadDocIndexCached, readMarkdownSource, type LoadedDocIndex } from "./markdown";
 import { hintOf, knownGen, readHint, writeHint, type Gen } from "./generation";
 import { shareWidget, liveScript, notFoundHtml, goneHtml, fileIndexHtml, STRIP_KEY_SCRIPT } from "./templates";
 
@@ -120,7 +120,7 @@ interface Target {
   key: string;
   relPath: string;
   kind: TargetKind;
-  docIndex?: DocIndex; // pre-fetched by resolveTarget so the md render doesn't re-list
+  docIndex?: LoadedDocIndex;
   object?: R2ObjectBody | R2Object; // keep a cold-route GET instead of HEAD + GET
 }
 
@@ -171,7 +171,7 @@ async function resolveTarget(env: Env, ctx: ExecutionContext, req: Request, user
       drop(readme);
       return page;
     }
-    let docIndex: DocIndex;
+    let docIndex: LoadedDocIndex;
     try {
       docIndex = await index;
     } catch (error) {
@@ -186,7 +186,7 @@ async function resolveTarget(env: Env, ctx: ExecutionContext, req: Request, user
     } else {
       drop(readme);
     }
-    return home ? { ...classify(username, siteId, home), docIndex } : classify(username, siteId, "");
+    return { ...classify(username, siteId, home ?? ""), docIndex };
   }
 
   if (rest.endsWith("/")) return probe(rest + "index.html");
@@ -501,7 +501,8 @@ export async function handleSite(
   if (target.kind === "index") {
     return serveHtmlCached(async () => {
       const prefix = sitePrefix(username, siteId);
-      const files = committedFiles(await listAll(env.SITES, prefix), username, siteId, meta).map(o => {
+      const listing = target.docIndex?.listing ?? await listAll(env.SITES, prefix);
+      const files = committedFiles(listing, username, siteId, meta).map(o => {
         const path = o.key.slice(prefix.length);
         return { path, bytes: o.size, contentType: contentTypeFor(path) };
       });
@@ -513,8 +514,10 @@ export async function handleSite(
     return serveHtmlCached(async () => {
       const obj = target.object ?? await env.SITES.get(target.key);
       if (!obj || !("body" in obj)) return null;
-      const source = await readMarkdownSource(obj as R2ObjectBody);
-      const index = target.docIndex ?? await loadDocIndexCached(env, ctx, username, siteId, knownGen(gen));
+      const [source, index] = await Promise.all([
+        readMarkdownSource(obj as R2ObjectBody),
+        target.docIndex ?? loadDocIndexCached(env, ctx, username, siteId, knownGen(gen)),
+      ]);
       return renderDoc(siteId, target.relPath, source, index);
     });
   }

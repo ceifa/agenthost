@@ -112,15 +112,6 @@ function createParser(headings: Heading[]) {
   return parser;
 }
 
-async function listMarkdown(env: Env, username: string, siteId: string): Promise<string[]> {
-  const prefix = sitePrefix(username, siteId);
-  const objs = await listAll(env.SITES, prefix);
-  return objs
-    .map((o) => o.key.slice(prefix.length))
-    .filter((p) => /\.md$/i.test(p) && !p.startsWith("_"))
-    .sort();
-}
-
 interface NavEntry {
   href: string;
   title: string;
@@ -213,15 +204,13 @@ export interface DocIndex {
   nav: NavEntry[] | null;
 }
 
-async function loadDocIndex(env: Env, username: string, siteId: string): Promise<DocIndex> {
-  const files = await listMarkdown(env, username, siteId);
-  const nav = await loadSummaryNav(env, username, siteId, files);
-  return { files, nav };
+export interface LoadedDocIndex extends DocIndex {
+  listing?: R2Object[];
 }
 
 // Share the small navigation index across every page of this generation. The
-// original Markdown stays in R2; this only uses the existing edge Cache API.
-export async function loadDocIndexCached(env: Env, ctx: ExecutionContext, username: string, siteId: string, gen: Gen): Promise<DocIndex> {
+// full listing, when needed for a file homepage, stays local to this request.
+export async function loadDocIndexCached(env: Env, ctx: ExecutionContext, username: string, siteId: string, gen: Gen): Promise<LoadedDocIndex> {
   const key = (g: number) => new Request(`https://as-doc-index.internal/${username}/${siteId}/g${g}/r${RENDER_VERSION}`);
   if (gen.guess !== null) {
     const hit = await caches.default.match(key(gen.guess));
@@ -230,11 +219,16 @@ export async function loadDocIndexCached(env: Env, ctx: ExecutionContext, userna
       return hit.json<DocIndex>();
     }
   }
-  const index = await loadDocIndex(env, username, siteId);
+  const prefix = sitePrefix(username, siteId);
+  const listing = await listAll(env.SITES, prefix);
+  const files = listing.map(o => o.key.slice(prefix.length))
+    .filter(path => /\.md$/i.test(path) && !path.startsWith("_"))
+    .sort();
+  const index = { files, nav: await loadSummaryNav(env, username, siteId, files) };
   ctx.waitUntil(gen.confirmed.then(g => g === null ? undefined : caches.default.put(key(g), new Response(JSON.stringify(index), {
     headers: { "content-type": "application/json", "cache-control": "public, max-age=31536000, immutable" },
   }))).catch(() => {}));
-  return index;
+  return files.length ? index : { ...index, listing };
 }
 
 // Read only enough to decide whether this is a render or a source preview.
