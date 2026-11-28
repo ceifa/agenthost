@@ -185,8 +185,13 @@ function renderPager(entries: NavEntry[], current: string): string {
   const prev = entries[i - 1];
   const next = entries[i + 1];
   if (!prev && !next) return "";
+  // The arrow sits on the label's line, not the title's: a long title wraps, and
+  // an arrow beside it would end up floating next to whichever line it landed on.
+  const arrow = (d: string) =>
+    `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
+  const label = { prev: `${arrow("M13 8H3M7 4 3 8l4 4")}Previous`, next: `Next${arrow("M3 8h10M9 4l4 4-4 4")}` };
   const link = (e: NavEntry, rel: "prev" | "next") =>
-    `<a class="${rel}" href="${esc(docHref(e.href))}" rel="${rel}"><span>${rel === "prev" ? "Previous" : "Next"}</span>${esc(e.title)}</a>`;
+    `<a class="${rel}" href="${esc(docHref(e.href))}" rel="${rel}"><span class="dir">${label[rel]}</span>${esc(e.title)}</a>`;
   return `${prev ? link(prev, "prev") : "<span></span>"}${next ? link(next, "next") : ""}`;
 }
 
@@ -274,7 +279,8 @@ export function renderDoc(siteId: string, mdPath: string, source: string, index:
     title,
     contentHtml,
     source,
-    sidebarHtml: renderSidebar(entries, mdPath),
+    // The sidebar is for getting to the other pages; a lone document has none.
+    sidebarHtml: entries.some((e) => e.href !== mdPath) ? renderSidebar(entries, mdPath) : "",
     tocHtml: renderToc(headings),
     pagerHtml: renderPager(entries, mdPath),
     mermaid: !oversized && usesMermaid(source),

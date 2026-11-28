@@ -597,12 +597,24 @@ renders it server-side into our **GitBook-style** shell instead of serving raw t
   so a block looks like the editor the reader already reads code in.
   highlight.js publishes `/// <reference lib="dom" />` in its types, which would drag the
   DOM lib over `@cloudflare/workers-types`; `src/shims/` + tsconfig `paths` keep it out.
-- **Shell:** one amber accent over the landing's palette, prose in a ~72ch sans measure,
-  chrome and code in mono. It follows `prefers-color-scheme` both ways, collapses the
+- **Shell:** a reading page, not an app. Prose is set in a system old-style serif stack
+  (Iowan Old Style → Palatino → P052 → Georgia; no webfont) at a ~90-character measure,
+  centered on the page; navigation, tables and labels are in the system sans, code in mono,
+  and there is no accent color — ink, one grey and a wash for code. A share with a single
+  page gets no sidebar at all; with several, the sidebar sits beside the centered column.
+  It follows `prefers-color-scheme` both ways, drops the outline and then collapses the
   sidebar behind a CSS-only hamburger under 900px (a hidden checkbox holds the state, so it
-  stays keyboard-reachable), and prints without the chrome. The only
-  JavaScript is a copy button per code block and a scroll wrapper for wide tables — the page
-  is complete without it.
+  stays keyboard-reachable), and prints without the chrome.
+- **Motion:** one entrance — the article rises into place and the outline fades in after
+  it; the sidebar never animates, so it holds still while pages change beside it. Moving
+  between the pages of a share is a cross-document view transition (a short cross-fade,
+  where the browser supports it). `client/entrance.ts`, inlined in `<head>`, sets `still`
+  on `<html>` to skip the entrance on a reload — live reload (§6) reloads on every publish,
+  usually with the reader mid-document — and under a view transition. All of it sits behind
+  `prefers-reduced-motion: no-preference`.
+- **JavaScript** is progressive enhancement only: that entrance guard, a copy button per
+  code block, a scroll wrapper for wide tables, and the outline marker that follows the
+  section being read. The page is complete without it.
 - **Mixed sites just work:** `.html` is served as-is (§6); only `.md` gets the renderer. The
   share widget (§6.5), `noindex`, and the private gate all still apply to the rendered page
   (it's our HTML).

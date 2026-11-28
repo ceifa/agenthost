@@ -8,6 +8,7 @@ import { encodePath } from "./ids";
 import LIVE_JS from "./client/gen/live";
 import COPY_LINK_JS from "./client/gen/copy-link";
 import DOC_JS from "./client/gen/doc";
+import ENTRANCE_JS from "./client/gen/entrance";
 
 export function esc(s: string): string {
   return s
@@ -70,74 +71,111 @@ export function liveScript(version: string, lastDeployAt = 0): string {
   return `<script data-version="${esc(version)}" data-deployed-at="${lastDeployAt}" data-cfg="${esc(JSON.stringify(LIVE))}">${LIVE_JS}</script>`;
 }
 
-// Docs shell: prose in a sans measure of ~82ch, chrome and code in mono, one
-// amber accent — the landing's palette, adapted to both color schemes.
+// Docs shell: a reading page. Prose is set in a system old-style serif at a
+// ~90-character measure, centered on the page; navigation, tables and labels
+// are in the system sans, code in mono. No accent color — ink, one muted grey
+// and a wash for code — so the document's own content is the only thing that
+// stands out. Follows the reader's color scheme both ways.
 const DOC_CSS = `
-:root{color-scheme:light dark;--measure:60rem;
---bg:#fbfaf8;--fg:#16181c;--dim:#5f636b;--line:#e4e1dc;--card:#f2f0ec;--accent:#8a5300;--sel:rgba(138,83,0,.13);
---sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+:root{color-scheme:light dark;--measure:800px;--gutter:48px;
+--bg:#fff;--fg:#242422;--dim:#6d6c68;--line:#e6e5e1;--wash:#f4f4f1;--sel:rgba(36,36,34,.14);
+--serif:"Iowan Old Style","Palatino Linotype",Palatino,"URW Palladio L",P052,Georgia,serif;
+--sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+--mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
 --add:#1b6b3a;--del:#a32b2b;
 /* VS Code Light+ token colors */
 --t-comment:#008000;--t-keyword:#0000ff;--t-type:#267f99;--t-function:#795e26;--t-string:#a31515;
 --t-number:#098658;--t-variable:#001080;--t-tag:#800000;--t-regexp:#811f3f;--t-meta:#0000ff;
---mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace}
-@media(prefers-color-scheme:dark){:root{--bg:#0c0d0f;--fg:#e9e7e2;--dim:#83868c;--line:#23252a;--card:#141518;--accent:#f2b544;--sel:rgba(242,181,68,.18);--add:#7bc98e;--del:#f08a8a;/* VS Code Dark+ */--t-comment:#6a9955;--t-keyword:#569cd6;--t-type:#4ec9b0;--t-function:#dcdcaa;--t-string:#ce9178;--t-number:#b5cea8;--t-variable:#9cdcfe;--t-tag:#569cd6;--t-regexp:#d16969;--t-meta:#569cd6}}
+/* the tick of a done task, in the page color; a data URI cannot read var(--bg) */
+--tick:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.6 8.4l2.9 2.9 5.9-6.4'/%3E%3C/svg%3E")}
+@media(prefers-color-scheme:dark){:root{--bg:#191918;--fg:#e6e4df;--dim:#9b9993;--line:#30302d;--wash:#232321;--sel:rgba(230,228,223,.2);--tick:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23191918' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.6 8.4l2.9 2.9 5.9-6.4'/%3E%3C/svg%3E");--add:#7bc98e;--del:#f08a8a;/* VS Code Dark+ */--t-comment:#6a9955;--t-keyword:#569cd6;--t-type:#4ec9b0;--t-function:#dcdcaa;--t-string:#ce9178;--t-number:#b5cea8;--t-variable:#9cdcfe;--t-tag:#569cd6;--t-regexp:#d16969;--t-meta:#569cd6}}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:400 16px/1.7 var(--sans);-webkit-font-smoothing:antialiased}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--fg);font:400 18px/1.65 var(--serif);font-kerning:normal}
 ::selection{background:var(--sel)}
-a{color:var(--accent);text-decoration:none}
-:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+a{color:inherit;text-decoration:none}
+:focus-visible{outline:2px solid var(--fg);outline-offset:3px;border-radius:2px}
 
-.layout{display:grid;grid-template-columns:266px minmax(0,1fr);align-items:start}
-.layout.has-toc{grid-template-columns:266px minmax(0,1fr) 216px}
+/* Three tracks with the reading column in the middle one, so the text is
+   centered on the page whether or not it has a sidebar or an outline. */
+.layout{position:relative;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,calc(var(--measure) + 2*var(--gutter))) minmax(0,1fr);align-items:start;max-width:1520px;margin-inline:auto}
+/* With a sidebar the two rails are fixed and the column centers in the space
+   between them, so whatever width is left over becomes air on both sides of
+   the text. The outline rail stays reserved on a page that has no outline:
+   the column must not jump sideways from one page of a share to the next. */
+.layout.has-nav{grid-template-columns:264px minmax(0,1fr) 240px}
 
-/* ---- sidebar ---- */
-.sidebar{position:sticky;top:0;max-height:100vh;overflow-y:auto;border-right:1px solid var(--line);padding:26px 16px 40px;font-family:var(--mono)}
-.site{display:block;padding:0 10px 18px;font-size:13px;font-weight:600;color:var(--fg);letter-spacing:-.01em;overflow-wrap:anywhere}
+/* ---- sidebar: only on a share with more than one page ---- */
+.sidebar{grid-column:1;grid-row:1;position:sticky;top:0;max-height:100vh;overflow-y:auto;width:264px;padding:98px 24px 48px 32px;font:400 14px/1.4 var(--sans)}
+.site{display:block;margin-bottom:12px;font-weight:600;overflow-wrap:anywhere}
 .sidebar ul{list-style:none;margin:0;padding:0}
-.sidebar a{display:block;padding:5px 10px;border-left:2px solid transparent;color:var(--dim);font-size:13px;line-height:1.45}
-.sidebar a:hover{color:var(--fg)}
-.sidebar a.active{color:var(--fg);border-left-color:var(--accent);background:var(--card)}
-.sidebar .d1 a{padding-left:24px}.sidebar .d2 a{padding-left:38px}
+.sidebar li a{display:block;padding:5px 0;color:var(--dim);transition:color .15s}
+.sidebar,.toc,pre,.scroll{scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--dim) 45%,transparent) transparent}
+.sidebar li a:hover{color:var(--fg)}
+.sidebar li a.active{color:var(--fg);font-weight:600}
+.sidebar .d1 a{padding-left:14px}.sidebar .d2 a{padding-left:28px}
 .nav-btn,.nav-state{display:none}
 
 /* ---- content ---- */
-.content{padding:52px 60px 80px;min-width:0}
-article,.pager,.doc-actions,.raw{max-width:var(--measure);margin-inline:auto}
+.content{grid-column:2;grid-row:1;padding:88px var(--gutter) 120px;min-width:0}
+article,.pager,.raw{max-width:var(--measure);margin-inline:auto}
 article>:first-child{margin-top:0}
-h1,h2,h3,h4{line-height:1.25;letter-spacing:-.02em;overflow-wrap:break-word}
-h1{font-size:32px;margin:0 0 24px}
-h2{font-size:23px;margin:56px 0 16px}
-h3{font-size:18px;margin:32px 0 12px}
-h4{font-size:16px;margin:26px 0 10px}
-.anchor{opacity:0;margin-left:.35em;color:var(--dim);font-weight:400;transition:opacity .12s}
-h2:hover .anchor,h3:hover .anchor,.anchor:focus{opacity:1}
-p,ul,ol,blockquote,table,pre,details{margin:0 0 18px}
-ul,ol{padding-left:22px}li{margin:5px 0}li>ul,li>ol{margin:5px 0}
+h1,h2,h3,h4,h5,h6{font-weight:600;line-height:1.25;overflow-wrap:break-word;text-wrap:balance}
+h1{font-size:2.1em;line-height:1.15;letter-spacing:-.012em;margin:0 0 .8em}
+h2{font-size:1.5em;margin:2.1em 0 .6em}
+h3{font-size:1.2em;margin:1.8em 0 .5em}
+h4{font-size:1em;margin:1.7em 0 .4em}
+h5,h6{font:600 .78em/1.4 var(--sans);color:var(--dim);margin:2em 0 .5em}
+/* a deep-linked heading stops short of the window's edge */
+h1,h2,h3,h4,h5,h6{scroll-margin-top:28px}
+/* the section link hangs in the margin, so showing it never moves the heading */
+h2,h3,h4{position:relative}
+.anchor{position:absolute;right:100%;top:0;padding-right:.3em;opacity:0;color:var(--dim);font-weight:400;transition:opacity .15s}
+h2:hover .anchor,h3:hover .anchor,h4:hover .anchor,.anchor:focus{opacity:1}
+p,ul,ol,dl,blockquote,table,pre,details{margin:0 0 1.3em}
+p{text-wrap:pretty}
+ul,ol{padding-left:1.4em}li{margin:.3em 0}li>ul,li>ol{margin:.3em 0}
 li::marker{color:var(--dim)}
-hr{border:0;border-top:1px solid var(--line);margin:40px 0}
-blockquote{border-left:2px solid var(--accent);padding:2px 0 2px 18px;color:var(--dim)}
+/* a thematic break is a pause, not a wall: a short rule in the middle */
+hr{border:0;border-top:1px solid var(--dim);width:72px;margin:3em auto;opacity:.55}
+blockquote{border-left:2px solid color-mix(in srgb,var(--dim) 50%,transparent);padding:.1em 0 .1em 1.2em}
 blockquote>:last-child{margin-bottom:0}
-img{max-width:100%;height:auto}
+img,video{max-width:100%;height:auto}
 strong{font-weight:600}
-kbd{font:500 12px var(--mono);border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:1px 5px;background:var(--card)}
+summary{cursor:pointer;font-weight:600}
+summary::marker{color:var(--dim)}
+details[open]>summary{margin-bottom:.6em}
+mark{background:color-mix(in srgb,#f5c542 40%,transparent);color:inherit;padding:.05em .15em;border-radius:2px}
+sup,sub{line-height:0;font-size:.72em}
+figure{margin:0 0 1.3em}
+figcaption{margin-top:.6em;color:var(--dim);font:400 13.5px/1.45 var(--sans);text-align:center}
+dt{font-weight:600}dd{margin:0 0 .6em 1.4em}
+kbd{font:500 .72em var(--mono);border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:1px 5px;background:var(--wash)}
 abbr{text-decoration-color:var(--dim)}
-article a{text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--accent) 40%,transparent);text-underline-offset:3px}
-article a:hover{text-decoration-color:var(--accent)}
+article a{text-decoration:underline;text-decoration-thickness:1px;text-decoration-color:color-mix(in srgb,currentColor 38%,transparent);text-underline-offset:.2em;transition:text-decoration-color .15s}
+article a:hover{text-decoration-color:currentColor}
+article .anchor{text-decoration:none}
 
-/* GFM task lists — no bullet, checkbox on the text baseline */
-li:has(>input[type=checkbox]){list-style:none;margin-left:-22px;padding-left:22px}
-li>input[type=checkbox]{margin:0 8px 0 -22px;accent-color:var(--accent);vertical-align:middle}
+/* GFM task lists — no bullet, and a drawn box instead of the native one: the
+   checkboxes are disabled, which the browser would grey out as if unavailable */
+li:has(>input[type=checkbox]){list-style:none;margin-left:-1.4em;padding-left:1.4em}
+li>input[type=checkbox]{-webkit-appearance:none;appearance:none;width:.86em;height:.86em;margin:0 .54em 0 -1.4em;border:1px solid var(--dim);border-radius:3px;vertical-align:-.07em;opacity:1}
+li>input[type=checkbox]:checked{border-color:var(--fg);background:var(--fg) var(--tick) center/100% no-repeat}
 
 /* ---- source view: the same pure-CSS checkbox trick as the nav, so the raw
    markdown is one click away and still there with JS off ---- */
 .raw-state{position:absolute;width:1px;height:1px;opacity:0;margin:0}
-.doc-actions{display:flex;justify-content:flex-end;gap:8px;margin-bottom:14px}
-.act{display:inline-flex;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:6px;color:var(--dim);font:500 11px/1 var(--mono);letter-spacing:.06em;text-transform:uppercase;padding:7px 10px;cursor:pointer}
-.act:hover{color:var(--fg);border-color:var(--accent)}
-#raw:focus-visible~.layout .act[for=raw]{outline:2px solid var(--accent);outline-offset:3px}
+/* above the outline: its sticky column reaches the top of the page and, coming
+   later in the document, would otherwise sit over these and swallow the clicks */
+.doc-actions{position:absolute;z-index:1;top:20px;right:24px;display:flex;gap:2px}
+.act{background:0;border:0;border-radius:6px;color:var(--dim);font:400 13px/1 var(--sans);padding:8px 10px;cursor:pointer;transition:color .15s,background-color .15s}
+.act:hover{color:var(--fg);background:var(--wash)}
+#raw:focus-visible~.layout .act[for=raw]{outline:2px solid var(--fg);outline-offset:3px}
 .act .rendered{display:none}
-.raw{display:none;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:18px 20px;font:400 13.5px/1.75 var(--mono)}
+/* the copy button doc.ts adds belongs to the source view only */
+.copy-src{display:none}
+#raw:checked~.layout .copy-src{display:block}
+.raw{display:none;white-space:pre-wrap;overflow-wrap:anywhere;background:0;border-radius:0;padding:0;font:400 14px/1.7 var(--mono)}
 #raw:checked~.layout .act .rendered{display:inline}
 #raw:checked~.layout .act .source{display:none}
 /* the toc column stays reserved while its links are hidden, so toggling the
@@ -146,20 +184,24 @@ li>input[type=checkbox]{margin:0 8px 0 -22px;accent-color:var(--accent);vertical
 #raw:checked~.layout .raw{display:block}
 
 /* ---- code ---- */
-code{font-family:var(--mono);font-size:.875em}
-:not(pre)>code{background:var(--card);border:1px solid var(--line);padding:.5px 5px;border-radius:4px;overflow-wrap:anywhere}
-pre{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:14px 16px;overflow-x:auto;line-height:1.6}
-pre code{background:0;border:0;padding:0;font-size:13.5px}
-pre.mermaid{background:0;border:0;padding:0;text-align:center;line-height:normal}
+code,samp{font-family:var(--mono);font-size:.84em}
+:not(pre)>code{background:var(--wash);padding:.12em .36em;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--wash);border-radius:8px;padding:16px 18px;overflow-x:auto;font:400 13.5px/1.6 var(--mono)}
+pre code{background:0;padding:0;font-size:inherit}
+pre.mermaid{background:0;padding:0;text-align:center;line-height:normal}
 pre.mermaid svg{max-width:100%;height:auto}
 /* the wrapper, not the <pre>, is the positioning context: <pre> scrolls, so
    anything absolute inside it would scroll away with the code */
-.codeblock{position:relative;margin:0 0 18px}
+.codeblock{position:relative;margin:0 0 1.3em}
 .codeblock pre{margin:0}
-.copy{position:absolute;top:7px;right:7px;opacity:0;transition:opacity .12s;background:var(--bg);color:var(--dim);border:1px solid var(--line);border-radius:5px;padding:3px 9px;font:500 11px var(--mono);cursor:pointer}
+/* A block hangs into the gutter by its own padding, so the code's first column
+   lines up with the prose and the wash is what sticks out. */
+.codeblock,article>pre{margin-inline:-18px}
+.copy{position:absolute;top:8px;right:8px;opacity:0;transition:opacity .12s;background:var(--bg);color:var(--dim);border:1px solid var(--line);border-radius:5px;padding:4px 9px;font:400 12px var(--sans);cursor:pointer}
 .codeblock:hover .copy,.copy:focus{opacity:1}.copy:hover{color:var(--fg)}
-/* the language label hands its corner over to the copy button on hover */
-.codeblock[data-lang]::before{content:attr(data-lang);position:absolute;top:10px;right:12px;font:400 11px var(--mono);color:var(--dim);transition:opacity .12s}
+/* the language label hands its corner over to the copy button on hover; its
+   own patch of wash keeps a long first line from running through it */
+.codeblock[data-lang]::before{content:attr(data-lang);position:absolute;top:7px;right:8px;padding:3px 7px;border-radius:5px;background:var(--wash);font:400 12px var(--sans);color:var(--dim);transition:opacity .12s}
 .codeblock[data-lang]:hover::before{opacity:0}
 
 /* Syntax: VS Code's own token colors — Dark+ and Light+ — because a code block
@@ -177,33 +219,76 @@ pre.mermaid svg{max-width:100%;height:auto}
 .hljs-emphasis{font-style:italic}.hljs-strong{font-weight:600}
 .hljs-addition{color:var(--add)}.hljs-deletion{color:var(--del)}
 
-/* ---- tables ---- */
-.scroll{overflow-x:auto;margin:0 0 18px}
-table{border-collapse:collapse;width:100%;font-size:14.5px}
-th,td{border:1px solid var(--line);padding:8px 12px;text-align:left;vertical-align:top}
-th{background:var(--card);font-weight:600}
+/* ---- tables: sans with aligned figures, ruled between rows only. No
+   text-align on the cells themselves — that would override the column
+   alignment Markdown sets through the align attribute. ---- */
+.scroll{overflow-x:auto;margin:0 0 1.3em}
+.scroll>table{margin:0}
+table{border-collapse:collapse;width:100%;font:400 14.5px/1.5 var(--sans);font-variant-numeric:tabular-nums}
+th,td{border-bottom:1px solid var(--line);padding:9px 24px 9px 0;vertical-align:top}
+th:last-child,td:last-child{padding-right:0}
+th{font-weight:600;border-bottom-color:var(--dim)}
+th:not([align]){text-align:left}
+td code,th code{font-size:.9em}
 
 /* ---- on this page ---- */
-.toc{position:sticky;top:0;max-height:100vh;overflow-y:auto;padding:56px 24px 40px 0;font-family:var(--mono);font-size:12px}
-.toc h2{all:unset;display:block;color:var(--dim);margin-bottom:10px;font-size:11px;letter-spacing:.06em;text-transform:uppercase}
-.toc ul{list-style:none;margin:0;padding:0}
-.toc a{display:block;padding:4px 0;color:var(--dim);line-height:1.45}
-.toc a:hover{color:var(--fg)}
-.toc .h3 a{padding-left:14px}
+.toc{grid-column:3;grid-row:1;position:sticky;top:0;max-height:100vh;overflow-y:auto;width:220px;margin-left:32px;padding:98px 16px 48px 0;font:400 13px/1.45 var(--sans)}
+.has-nav .toc{width:auto;margin-left:0;padding-right:24px}
+.toc h2{all:unset;display:block;font-weight:600;margin-bottom:10px}
+.toc ul{position:relative;list-style:none;margin:0;padding:0;border-left:1px solid var(--line)}
+.toc li{margin:0}
+.toc a{display:block;padding:4px 0 4px 14px;color:var(--dim);transition:color .15s}
+.toc a:hover,.toc a[aria-current]{color:var(--fg)}
+.toc .h3 a{padding-left:26px}
+/* where the reader is: one bar on the list's rule, moved by doc.ts through
+   --y and --h. Without JS both stay unset and the bar has no height. */
+.toc ul::before{content:"";position:absolute;left:-1px;top:0;width:1px;height:var(--h,0px);transform:translateY(var(--y,0px));background:var(--fg);transition:transform .28s cubic-bezier(.2,.7,.2,1),height .28s cubic-bezier(.2,.7,.2,1)}
 
-/* ---- prev / next ---- */
-.pager{display:flex;justify-content:space-between;gap:14px;margin-top:56px;border-top:1px solid var(--line);padding-top:22px}
-.pager a{flex:0 1 48%;border:1px solid var(--line);border-radius:8px;padding:12px 16px;color:var(--fg);font-size:14px;font-weight:500}
-.pager a:hover{border-color:var(--accent)}
+/* ---- prev / next: the neighbouring pages, each under a small direction
+   label with its arrow. Hovering nudges the arrow the way the link goes. ---- */
+.pager{display:flex;justify-content:space-between;gap:32px;margin-top:88px;border-top:1px solid var(--line);padding-top:28px}
+.pager a{flex:0 1 46%;font-size:1.1em;font-weight:600;line-height:1.3;text-wrap:balance}
 .pager .next{margin-left:auto;text-align:right}
-.pager span{display:block;color:var(--dim);font:400 11px/2 var(--mono);text-transform:uppercase;letter-spacing:.06em}
+.pager .dir{display:flex;align-items:center;gap:6px;margin-bottom:5px;color:var(--dim);font:400 13px/1.6 var(--sans);transition:color .15s}
+.pager .next .dir{justify-content:flex-end}
+.pager svg{flex:none;width:15px;height:15px;transition:transform .2s cubic-bezier(.2,.7,.2,1)}
+.pager a:hover .dir{color:var(--fg)}
+.pager .prev:hover svg{transform:translateX(-3px)}
+.pager .next:hover svg{transform:translateX(3px)}
+
+/* ---- motion: one entrance — the text rises into place and the outline
+   follows it in. The sidebar never animates, so it holds still while pages
+   change beside it. client/entrance.ts sets .still to skip the entrance on a
+   reload and under a view transition; moving between the pages of a share is
+   that cross-fade. ---- */
+@keyframes rise{from{opacity:0;transform:translateY(14px)}}
+@keyframes fade{from{opacity:0}}
+@media(prefers-reduced-motion:no-preference){
+html{scroll-behavior:smooth}
+@view-transition{navigation:auto}
+::view-transition-old(root),::view-transition-new(root){animation-duration:.22s}
+article,.raw{animation:rise .7s cubic-bezier(.16,1,.3,1) backwards}
+.toc{animation:fade .6s ease .3s backwards}
+.copy-src{animation:fade .25s ease backwards}
+@media(max-width:900px){#nav:checked~.layout .sidebar ul{animation:fade .2s ease backwards}}
+.still article,.still .raw,.still .toc{animation:none}
+}
+@media(prefers-reduced-motion:reduce){*,::before,::after{transition:none!important}}
+
+/* ---- too narrow to keep the outline at a comfortable distance from the
+   text: it goes, and with a sidebar the column centers in what is left ---- */
+@media(max-width:1439px){
+.layout.has-nav{grid-template-columns:264px minmax(0,1fr)}
+.toc{display:none}
+}
 
 /* ---- mobile: the sidebar collapses behind a pure-CSS toggle ---- */
 @media(max-width:900px){
-.layout,.layout.has-toc{grid-template-columns:minmax(0,1fr)}
-.toc{display:none}
-.sidebar{position:static;max-height:none;border-right:0;border-bottom:1px solid var(--line);padding:14px 16px}
-.site{display:inline-block;padding:0;line-height:26px}
+:root{--gutter:22px}
+body{font-size:17px}
+.layout,.layout.has-nav{display:block}
+.sidebar{position:static;max-height:none;width:auto;border-bottom:1px solid var(--line);padding:14px var(--gutter)}
+.site{display:inline-block;margin:0;line-height:26px}
 /* the checkbox is the open/closed state: invisible, but still tab-reachable */
 .nav-state{display:block;position:absolute;width:1px;height:1px;opacity:0;margin:0}
 .nav-btn{display:block;float:right;color:var(--dim);cursor:pointer;padding:1px 0 0}
@@ -211,21 +296,22 @@ th{background:var(--card);font-weight:600}
 .nav-btn .close{display:none}
 #nav:checked~.layout .nav-btn .open{display:none}
 #nav:checked~.layout .nav-btn .close{display:block}
-#nav:focus-visible~.layout .nav-btn{outline:2px solid var(--accent);outline-offset:4px;border-radius:3px}
-.sidebar ul{display:none;padding-top:12px;clear:both}
+#nav:focus-visible~.layout .nav-btn{outline:2px solid var(--fg);outline-offset:4px;border-radius:3px}
+.sidebar ul{display:none;padding-top:10px;clear:both}
 #nav:checked~.layout .sidebar ul{display:block}
-.content{padding:28px 22px 64px}
-h1{font-size:27px}h2{font-size:21px}
-.raw{padding:14px 14px;font-size:12.5px}
+.content{padding:16px var(--gutter) 88px}
+.doc-actions{position:static;justify-content:flex-end;margin:0 -10px 18px 0}
+h1{font-size:1.75em}h2{font-size:1.35em}
+pre{font-size:13px}.raw{font-size:13px}
 /* a table scrolls in its wrapper instead of squeezing into four unreadable columns */
 table{min-width:34em}
-.pager a{font-size:13px}
 }
 @media print{
 .sidebar,.toc,.pager,.copy,.anchor,.doc-actions,.raw,#as-share{display:none!important}
-.layout,.layout.has-toc{grid-template-columns:1fr}
+article{animation:none}
+.layout,.layout.has-nav{display:block;max-width:none}
 .content{padding:0}article{display:block!important;max-width:none}
-pre,code{background:0}
+pre,:not(pre)>code{background:0}
 }
 `;
 
@@ -254,17 +340,21 @@ export function markdownShell(opts: {
     ? `<aside class="toc"><h2>On this page</h2>${opts.tocHtml}</aside>`
     : "";
   const pager = opts.pagerHtml ? `<nav class="pager">${opts.pagerHtml}</nav>` : "";
+  // A share with a single page has nothing to navigate to: no sidebar, no menu.
+  const nav = opts.sidebarHtml
+    ? `<nav class="sidebar"><label class="nav-btn" for="nav" aria-hidden="true">${MENU_ICONS}</label><a class="site" href="/">${esc(opts.siteId)}</a>${opts.sidebarHtml}</nav>`
+    : "";
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
 <title>${esc(opts.title)} · ${esc(opts.siteId)}</title>
-<style>${DOC_CSS}</style></head><body>
-<input type="checkbox" id="nav" class="nav-state" aria-label="Menu">
+<style>${DOC_CSS}</style><script>${ENTRANCE_JS}</script></head><body>
+${nav ? '<input type="checkbox" id="nav" class="nav-state" aria-label="Menu">' : ""}
 <input type="checkbox" id="raw" class="raw-state" aria-label="Show markdown source">
-<div class="layout${toc ? " has-toc" : ""}">
-<nav class="sidebar"><label class="nav-btn" for="nav" aria-hidden="true">${MENU_ICONS}</label><a class="site" href="/">${esc(opts.siteId)}</a>${opts.sidebarHtml}</nav>
+<div class="layout${toc ? " has-toc" : ""}${nav ? " has-nav" : ""}">
+${nav}
 <main class="content">
-<div class="doc-actions"><label class="act" for="raw"><span class="source">Markdown</span><span class="rendered">Rendered</span></label></div>
+<div class="doc-actions"><label class="act" for="raw"><span class="source">View Markdown</span><span class="rendered">View page</span></label></div>
 <article>${opts.contentHtml}</article><pre class="raw" id="raw-src">${esc(opts.source)}</pre>${pager}</main>
 ${toc}</div>
 <script>${DOC_JS}</script>${mermaidScript}</body></html>`;
