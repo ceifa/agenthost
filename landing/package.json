@@ -8,6 +8,6 @@
     "dev": "astro dev"
   },
   "dependencies": {
-    "astro": "^7.4.0"
+    "astro": "^7.4.13"
   }
 }
