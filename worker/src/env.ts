@@ -23,7 +23,7 @@ export interface Env {
   DEV_MODE?: string; // "1" honors the ?__host= routing override — local dev only
   // Per-IP rate limiters (Workers native binding; namespaces in wrangler.jsonc).
   // PUBLISH_LIMITER guards /publish (anonymous account minting is the main abuse
-  // lever); ACCESS_LIMITER throttles wrong-key attempts on private sites.
+  // lever); ACCESS_LIMITER throttles ?k attempts on private sites.
   PUBLISH_LIMITER: RateLimit;
   ACCESS_LIMITER: RateLimit;
   // Not per caller: one shared budget for new anonymous accounts, each of which

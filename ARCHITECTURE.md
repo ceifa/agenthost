@@ -371,13 +371,16 @@ Worker on `*.agenthost.page/*`, `run_worker_first` enabled:
      was public, and the record copy above, kept in the Cache API
      (`https://as-hints.internal/{username}/{siteId}`). It is rewritten by every fresh
      record read, by the `/_gen` poll (so the reload that follows a publish starts from
-     the new generation), and by every record write. With a hint, the
-     route and body caches are asked under its generation and R2 only for what they lack.
-     Without one, this location has not served the share lately, so the caches are
-     skipped and the files are read straight from R2.
-   - **Who gets it**: a request carrying `?k` or this share's cookie, or any request when
-     the hint says the share is public. A request with nothing to offer starts nothing,
-     so probing private or nonexistent shares costs the one record read it always did.
+     the new generation), and by every record write. The route and body caches are asked
+     under its generation and R2 only for what they lack. Without a hint there is no head
+     start: the record is read first, as it always was.
+   - **Who gets it**: any request when the hint says the share is public; otherwise one
+     whose `?k` or cookie hashes to the key hash in the hint's record copy, of any age.
+     That check is one SHA-256 and no I/O. Whether `?k` or a cookie is merely *present*
+     decides nothing, so a junk key or a fake cookie on a private or nonexistent share
+     costs the one record read, never a listing or file probes. The price is that the
+     first open of a share link at a location that has not seen the share waits for the
+     record; `warmShare` covers the publisher's location.
 
    What a cache said under a guessed generation is used only if the record confirms that
    generation; a file read from R2 is good whatever the generation turned out to be, since
@@ -484,16 +487,20 @@ rotating replaces the hash with a stored key.
 **Authorization — runs before §6 serve:**
 1. **Valid auth cookie** for this site → authorized, serve.
 2. Else **`?k=<key>`** present and equal to the share's key → set an auth cookie scoped to
-   the site's subdomain (`Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age` ~1y) **on the
-   page itself**. Opening a share link is the first request every reader makes, so it
+   the site's subdomain (`__Host-as_auth_{siteId}`, `Path=/; Secure; HttpOnly;
+   SameSite=Lax; Max-Age` ~1y) **on the page itself**. Opening a share link is the first request every reader makes, so it
    answers with the page rather than a redirect to it: one request and one record read
    instead of two. The key still doesn't linger: a script injected at the top of `<head>`
    (else `<body>`) drops `k` from the URL with `history.replaceState` before the page's
    own scripts run, and the response carries
    `Referrer-Policy: strict-origin-when-cross-origin`. A login never gets a `304`.
    Whatever can't clean its own URL — a static file, `?raw`, `?download`, a `HEAD`, a
-   404 — still gets the **302 to the same URL minus `?k`**. A reader who already holds
-   the cookie and follows a keyed link has the key dropped the same way.
+   404 — still gets the **302 to the same URL minus `?k`**, its path starting with a single
+   `/` so a request for `//evil.com` can't redirect off the host. A reader who already
+   holds the cookie and follows a keyed link has the key dropped the same way.
+   `ACCESS_LIMITER` (per IP, owner and share) is asked before a fresh record compares a
+   `?k`, so past the limit even the right key gets a 429. It slows online guessing; the
+   keyspace is what makes brute force infeasible.
    *(This is the "enters once, stays in" requirement.)*
 3. Else → serve our **password interstitial**: a small branded HTML page with an input;
    submitting re-tries via `?k`. Wrong key → re-prompt. *(This is the "no key in URL →
@@ -593,12 +600,24 @@ move hosted user sites off `agenthost.page`.
     worst it can do is shadow the Access cookie and force a new login.
 - **Publish API stays on `agenthost.page`** but is **token-based (Authorization header, not
   cookies)**, so cookie injection from user content can't compromise it.
-- **Hosted user sites + landing stay on `agenthost.page`.** Accepted residual risk: a
-  malicious site could set a `Domain=.agenthost.page` cookie that reaches sibling user sites.
-  This is **low-impact by design**: the §6.5 gate validates the cookie value against each
-  share's key, so a forged/fixed cookie that doesn't equal the real key simply fails
-  and falls through to the prompt — it cannot forge access to another site. We document it
-  and move on; a content sandbox domain remains an easy future hardening if needed.
+- **Hosted user sites + landing stay on `agenthost.page`.** Sibling shares are the same
+  site, which reaches private shares two ways:
+  - *The reader's real cookie rides along.* `SameSite` only stops cross-site requests, so
+    a share's page that loads `<script src>`, `<img>`, a stylesheet or a frame from a
+    private share the reader has opened gets it authorized. Every response for a
+    non-public share (files, pages, 304s, its 404, the login redirect and the prompt)
+    therefore carries `Cross-Origin-Resource-Policy: same-origin` and
+    `X-Content-Type-Options: nosniff`, and its pages `frame-ancestors 'self'`. CORP is
+    what stops the load. They are set per request after the cache, so public shares can
+    still be embedded anywhere.
+  - *Planted cookies.* A share can set a `Domain=.agenthost.page` cookie that reaches its
+    siblings. The gate checks every value against the share's key, so a forged one can't
+    grant access, and it can't hide the reader's real cookie either: the cookie is
+    `__Host-`-prefixed, which a browser refuses to set with `Domain=`, and a value sent
+    under the old `as_auth_` name (still accepted until those cookies expire) is one more
+    to try, not the only one. A share can still cookie-bomb the parent domain until
+    requests are too large to serve, which only a separate content domain would end.
+    A content sandbox domain remains an easy future hardening if needed.
 
 ---
 

@@ -3,18 +3,23 @@
 // R2 get / markdown render / file index → Share-widget + live-reload injection → noindex.
 
 import type { Env } from "./env";
-import { AUTH_COOKIE_PREFIX, CACHE_MAX_BYTES, RENDER_VERSION, LIVE, RECORD_TTL_MS } from "./config";
-import { sha256Hex, contentTypeFor, encodePath, shareUrl, siteHost } from "./ids";
-import { checkAccessKey, type KeyLogin } from "./auth";
+import { AUTH_COOKIE_PREFIX, LEGACY_AUTH_COOKIE_PREFIX, CACHE_MAX_BYTES, RENDER_VERSION, LIVE, RECORD_TTL_MS } from "./config";
+import { sha256Hex, contentTypeFor, encodePath, shareUrl, siteHost, timingSafeEqual } from "./ids";
+import { checkAccessKey, getCookies, PRIVATE_HEADERS, type KeyLogin } from "./auth";
 import { committedFiles, getMeta, listAll, mapBounded, siteFileKey, sitePrefix, visitKey, type SiteMeta } from "./storage";
 import { renderDoc, homeDoc, loadDocIndexCached, readMarkdownSource, type LoadedDocIndex } from "./markdown";
-import { forgetHint, knownGen, readHint, trustedRecord, writeHint, type Gen } from "./generation";
+import { forgetHint, knownGen, readHint, trustedRecord, writeHint, type Gen, type Hint } from "./generation";
 import { shareWidget, liveScript, notFoundHtml, goneHtml, fileIndexHtml, STRIP_KEY_SCRIPT } from "./templates";
 
 // noindex on every hosted-site response — only the apex landing is indexable.
 function siteHeaders(extra?: Record<string, string>): Headers {
   const h = new Headers(extra);
   h.set("x-robots-tag", "noindex, nofollow");
+  return h;
+}
+
+function isolate(h: Headers, gated: boolean): Headers {
+  if (gated) for (const [name, value] of Object.entries(PRIVATE_HEADERS)) h.set(name, value);
   return h;
 }
 
@@ -41,9 +46,11 @@ function htmlResponse(body: BodyInit | null, status: number): Response {
 // A site is now the root of its own subdomain, so both absolute (/css/app.css)
 // and relative (./css/app.css) paths resolve correctly with no <base> tweaking —
 // we just append the per-request Share widget and the live-reload probe.
-function decorate(html: BodyInit | null, opts: { shareUrl: string | null; live: string; lastDeployAt?: number; stripKey?: boolean }, status: number): Response {
+function decorate(html: BodyInit | null, opts: { shareUrl: string | null; live: string; lastDeployAt?: number; stripKey?: boolean; gated: boolean }, status: number): Response {
   const input = htmlResponse(html, status);
   input.headers.set("cache-control", "private, no-cache");
+  isolate(input.headers, opts.gated);
+  if (opts.gated) input.headers.set("content-security-policy", "frame-ancestors 'self'");
   const tail = (opts.shareUrl ? shareWidget(opts.shareUrl) : "") + liveScript(opts.live, opts.lastDeployAt);
   // Once, at the first of <head> or <body> the markup has.
   let strip = opts.stripKey ? STRIP_KEY_SCRIPT : "";
@@ -363,16 +370,25 @@ export async function handleSite(
   };
   if (trusted && trusted.age >= RECORD_TTL_MS / 2) ctx.waitUntil(renew().catch(() => {}));
   const reading = trusted ? null : readFresh();
-  // Only for a request that could be let in: one with a key or this share's
-  // cookie, or any at all when the share was last seen open to everyone.
-  const credential = url.searchParams.has("k") || (req.headers.get("cookie") ?? "").includes(`${AUTH_COOKIE_PREFIX}${siteId}=`);
+  const cookieNames = [AUTH_COOKIE_PREFIX + siteId, LEGACY_AUTH_COOKIE_PREFIX + siteId];
+  // Only for a request the share's last-seen record would let in: any at all
+  // when it was open, else one offering the key that record holds the hash of.
+  // That costs a hash and no I/O. Without a hint, the record decides first.
+  const promising = async (seen: Hint) => {
+    if (seen.meta?.tombstone) return false;
+    if (seen.open) return true;
+    const keyHash = seen.meta?.keyHash;
+    if (!keyHash) return false;
+    for (const offered of [url.searchParams.get("k") ?? "", ...getCookies(req, cookieNames)]) {
+      if (offered && timingSafeEqual(await sha256Hex(offered), keyHash)) return true;
+    }
+    return false;
+  };
   let ahead: { gen: Gen; target: Promise<Target | null>; body: Promise<Response | undefined>; settle: (g: number | null) => void } | null = null;
-  if (readable && (credential || hint?.open)) {
+  if (readable && hint && await promising(hint)) {
     let settle!: (g: number | null) => void;
-    // With a hint, the caches are asked under its generation, and R2 only for
-    // what they lack. Without one this location has not served the share
-    // lately, so its caches are skipped and the files read straight from R2.
-    const gen: Gen = { guess: hint?.gen ?? null, confirmed: new Promise(resolve => (settle = resolve)), cached: false };
+    // The caches are asked under the hint's generation, and R2 only for what they lack.
+    const gen: Gen = { guess: hint.gen, confirmed: new Promise(resolve => (settle = resolve)), cached: false };
     const target = resolveTargetCached(env, ctx, username, siteId, rest, gen, req, asFile);
     // A route that came without its object is in the caches: ask for the body
     // too, unless the answer is likely to be a 304 or is a HEAD.
@@ -407,7 +423,7 @@ export async function handleSite(
     if (meta.tombstone) return htmlResponse(goneHtml(), 410);
     if (meta.public || !(meta.accessKey || meta.keyHash)) return { meta, key: null, login: null };
     const gate = await checkAccessKey(req, env, {
-      accessKey: meta.accessKey, keyHash: meta.keyHash, label: siteId, cookieName: AUTH_COOKIE_PREFIX + siteId, limiterKey: siteId, throttle: fresh,
+      accessKey: meta.accessKey, keyHash: meta.keyHash, label: siteId, cookieNames, limiterKey: `${username}-${siteId}`, throttle: fresh,
     });
     if (gate instanceof Response) return gate;
     return typeof gate === "string" ? { meta, key: gate, login: null } : { meta, key: gate.key, login: gate };
@@ -433,6 +449,7 @@ export async function handleSite(
   if (admitted instanceof Response) return refuse(admitted);
   const { meta, key, login } = admitted;
   const gen = meta.generation;
+  const gated = key !== null;
 
   const share = shareUrl(host, key);
   const live = versionTag(gen);
@@ -488,7 +505,7 @@ export async function handleSite(
   if (!target) {
     dropBody();
     const custom = await env.SITES.get(siteFileKey(username, siteId, "404.html"));
-    if (custom) return decorate(req.method === "HEAD" ? null : custom.body, { shareUrl: share, live, lastDeployAt: meta.lastDeployAt, stripKey }, 404);
+    if (custom) return decorate(req.method === "HEAD" ? null : custom.body, { shareUrl: share, live, lastDeployAt: meta.lastDeployAt, stripKey, gated }, 404);
     return htmlResponse(notFoundHtml(), 404);
   }
 
@@ -514,7 +531,7 @@ export async function handleSite(
     if (matches || req.method === "HEAD") {
       cancelPrefetch();
       dropBody();
-      return new Response(null, { status: matches ? 304 : 200, headers: siteHeaders({ etag, "content-type": "text/html; charset=utf-8", "cache-control": "private, no-cache" }) });
+      return new Response(null, { status: matches ? 304 : 200, headers: isolate(siteHeaders({ etag, "content-type": "text/html; charset=utf-8", "cache-control": "private, no-cache" }), gated) });
     }
     // A cold route already holds the object it resolved to: serve that, and
     // let the put below refresh the entry, rather than ask the cache first.
@@ -530,7 +547,7 @@ export async function handleSite(
     }
     // HTMLRewriter accepts a stream: readers can receive the first bytes before
     // R2/cache finishes producing the page, without allocating a full HTML string.
-    const decorated = decorate(response.body, { shareUrl: share, live, lastDeployAt: meta.lastDeployAt, stripKey }, 200);
+    const decorated = decorate(response.body, { shareUrl: share, live, lastDeployAt: meta.lastDeployAt, stripKey, gated }, 200);
     decorated.headers.set("etag", etag);
     if (login) {
       decorated.headers.append("set-cookie", login.cookie);
@@ -591,7 +608,7 @@ export async function handleSite(
     h.set("cache-control", "no-cache");
     if (raw) h.set("content-type", "text/plain; charset=utf-8");
     if (download) h.set("content-disposition", attachmentDisposition(target.relPath.slice(target.relPath.lastIndexOf("/") + 1)));
-    return h;
+    return isolate(h, gated);
   };
   if (hit && supportsConditions) {
     cancelPrefetch();

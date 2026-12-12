@@ -68,15 +68,21 @@ export async function readJson(c: AppContext): Promise<Record<string, unknown> |
   return body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : null;
 }
 
-function getCookie(req: Request, name: string): string | null {
-  const header = req.headers.get("cookie");
-  if (!header) return null;
-  for (const part of header.split(";")) {
+// Every value sent under any of these names. A sibling share can plant a
+// Domain= cookie that comes first, so the first one is not necessarily the reader's.
+export function getCookies(req: Request, names: string[]): string[] {
+  const values: string[] = [];
+  for (const part of (req.headers.get("cookie") ?? "").split(";")) {
     const eq = part.indexOf("=");
-    if (eq !== -1 && part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
+    if (eq !== -1 && names.includes(part.slice(0, eq).trim())) values.push(part.slice(eq + 1).trim());
   }
-  return null;
+  return values;
 }
+
+// Sent with everything a private share answers. The reader's cookie rides
+// same-site requests from every sibling share, so only the share's own origin
+// may load what it serves.
+export const PRIVATE_HEADERS = { "cross-origin-resource-policy": "same-origin", "x-content-type-options": "nosniff" };
 
 // A reader who arrived with a matching ?k and no cookie yet. Either answer logs
 // them in: `cookie` on the page itself, when the page can drop the key from its
@@ -93,37 +99,43 @@ export async function checkAccessKey(
   req: Request,
   env: Env,
   // throttle: false when a fresh record will be asked before this refusal is final.
-  gate: { accessKey?: string; keyHash?: string; label: string; cookieName: string; limiterKey: string; throttle?: boolean },
+  // cookieNames: the one a login sets first, then older names still accepted.
+  gate: { accessKey?: string; keyHash?: string; label: string; cookieNames: string[]; limiterKey: string; throttle?: boolean },
 ): Promise<string | KeyLogin | Response> {
   const matches = async (key: string) => gate.accessKey !== undefined
     ? timingSafeEqual(key, gate.accessKey)
     : timingSafeEqual(await sha256Hex(key), gate.keyHash ?? "");
-  const cookie = getCookie(req, gate.cookieName);
-  if (cookie && await matches(cookie)) return cookie;
+  for (const cookie of getCookies(req, gate.cookieNames)) {
+    if (await matches(cookie)) return cookie;
+  }
 
   const url = new URL(req.url);
   const k = url.searchParams.get("k");
-  const noindex = { "x-robots-tag": "noindex, nofollow" };
+  const base = { "x-robots-tag": "noindex, nofollow", ...PRIVATE_HEADERS };
+  const prompt = (status: number) => new Response(interstitialHtml({ siteId: gate.label, apexHost: env.APEX_HOST, wrong: !!k, abuse: abuseMailto(env, url.host) }), {
+    status,
+    headers: { ...base, "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+  });
+  // Asked before the key is compared, so past the limit even the right key is
+  // turned away. It slows online guessing per IP; the keyspace is what makes
+  // brute force infeasible, and each attempt still costs an invocation.
+  if (k && gate.throttle !== false && !(await env.ACCESS_LIMITER.limit({ key: `${clientIp(req)}:${gate.limiterKey}` })).success) return prompt(429);
   if (k && await matches(k)) {
-    const cookie = `${gate.cookieName}=${k}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${AUTH_COOKIE_MAX_AGE}`;
+    const cookie = `${gate.cookieNames[0]}=${k}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${AUTH_COOKIE_MAX_AGE}`;
     return {
       key: k,
       cookie,
       redirect: () => {
         url.searchParams.delete("k");
-        const res = new Response(null, { status: 302, headers: { ...noindex, location: url.pathname + url.search } });
+        // A path starting // or /\ would send the browser to another host.
+        const location = "/" + url.pathname.replace(/^[/\\]+/, "") + url.search;
+        const res = new Response(null, { status: 302, headers: { ...base, location } });
         res.headers.append("set-cookie", cookie);
         return res;
       },
     };
   }
-  // Wrong key: throttle guessing before re-prompting. (The keyspace already
-  // makes brute force infeasible; this also caps the invocation cost.)
-  const limited = !!k && gate.throttle !== false && !(await env.ACCESS_LIMITER.limit({ key: `${clientIp(req)}:${gate.limiterKey}` })).success;
-  return new Response(interstitialHtml({ siteId: gate.label, apexHost: env.APEX_HOST, wrong: !!k, abuse: abuseMailto(env, url.host) }), {
-    status: limited ? 429 : 401,
-    headers: { ...noindex, "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
-  });
+  return prompt(401);
 }
 
 // Where to report a share, when the operator has set a contact: a mailto with

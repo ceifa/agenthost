@@ -47,7 +47,10 @@ export const CACHE_MAX_BYTES = 512 * MB;
 // in the air, and six is as many connections as one invocation may have open:
 // more would queue inside the runtime, not run.
 export const PUT_CONCURRENCY = 6;
-export const AUTH_COOKIE_PREFIX = "as_auth_";
+// __Host- cookies can't carry Domain=, so no sibling share can plant one here.
+export const AUTH_COOKIE_PREFIX = "__Host-as_auth_";
+// The name cookies were set under before that, still accepted until they expire.
+export const LEGACY_AUTH_COOKIE_PREFIX = "as_auth_";
 export const AUTH_COOKIE_MAX_AGE = 60 * 60 * 24 * 365; // ~1 year, seconds
 
 // Rendered markdown is cached per deploy generation, which a *site* bumps when it
