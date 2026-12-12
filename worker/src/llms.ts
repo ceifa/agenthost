@@ -8,6 +8,14 @@ import { formatBytes as size } from "./templates";
 
 const free = LIMITS.free;
 
+// The repo and registry copies publish to agenthost.page, so another instance
+// points only at its own /skill/.
+const registries = `- From source: https://github.com/ceifa/agenthost/tree/main/skills/agenthost
+- OpenClaw: openclaw skills install @ceifa/agenthost
+- skills.sh: npx skills add ceifa/agenthost --skill agenthost
+- Hermes: hermes skills tap add ceifa/agenthost
+`;
+
 export const llmsTxt = (apexHost: string, abuseEmail?: string): string => `# agenthost — publish a page, docs or files, get a private share link. No signup.
 
 ## Publish (one command, zero install)
@@ -27,9 +35,11 @@ curl -s -X PUT --data-binary @chart.png https://${apexHost}/shares/myblog/files/
   "username": "cleverotter4f2",
   "fileCount": 12,
   "bytes": 48213,
-  "ownerToken": "<SAVE THIS: every later call needs it>"
+  "ownerToken": "<SECRET, shown once: store it like a password; it can overwrite or delete every share>"
 }
 A PUT without Authorization creates a new account. Save ownerToken once and send it after.
+Never put the ownerToken in a published file, a commit, or the url you hand a human.
+Publish a build folder, not a project root (no .env, .git, keys).
 
 ## Republish the SAME url
 tar cf - -C ./dist . | curl -s -X PUT --data-binary @- \\
@@ -60,8 +70,4 @@ Steps 1 and 3 take the Authorization header. The file joins the share at /demo.m
 
 ## Install as a skill (optional — persist this contract)
 - Any agent: fetch https://${apexHost}/skill/SKILL.md and its references under /skill/.
-- From source: https://github.com/ceifa/agenthost/tree/main/skills/agenthost
-- OpenClaw: openclaw skills install @ceifa/agenthost
-- skills.sh: npx skills add ceifa/agenthost --skill agenthost
-- Hermes: hermes skills tap add ceifa/agenthost
-`;
+${apexHost.toLowerCase() === "agenthost.page" ? registries : ""}`;

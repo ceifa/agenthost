@@ -17,7 +17,7 @@ Plain `curl` and `tar` against `https://agenthost.page`. A share is one tree of 
 
 ## One account, reused forever
 
-A `PUT` without `Authorization` **creates a new account** every time. Make that call once, save the `ownerToken` it returns wherever the environment keeps durable secrets (it is shown once), and send it on every later call. Lose it and you start over with new URLs. Below, `$AGENTHOST_TOKEN` holds it.
+A `PUT` without `Authorization` **creates a new account** every time. Make that call once, save the `ownerToken` it returns wherever the environment keeps durable secrets (it is shown once), and send it on every later call. Lose it and you start over with new URLs. It is a password that can overwrite or delete every share: never put it in a published file, a commit, or the url you hand the human. Below, `$AGENTHOST_TOKEN` holds it.
 
 ## Publish
 
@@ -35,6 +35,7 @@ curl -s -X PUT --data-binary @chart.png -H "Authorization: Bearer $AGENTHOST_TOK
   https://agenthost.page/shares/myblog/files/img/chart.png
 ```
 
+- Publish a build folder, never a project root: `.env`, `.git` and keys would go up with it.
 - `PUT /shares/{id}` **replaces every file**; `?mode=merge` keeps the ones the body doesn't carry. The same `id` keeps the same URL.
 - A file is named only by its URL path. Percent-encode spaces and accents.
 - `.md` files make a docs site, with GFM and ` ```mermaid ` diagrams rendered: `README.md` is the home, `SUMMARY.md` sets the order. With no `index.html` or Markdown, `/` previews the single file or lists them all.
