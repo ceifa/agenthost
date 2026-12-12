@@ -33,6 +33,10 @@ describe("direct R2 upload signing", () => {
     expect(new URL(signed.url).searchParams.get("X-Amz-SignedHeaders")).toBe("content-length;content-type;host");
     expect(signed.headers).toEqual({ "content-length": "4", "content-type": "video/webm" });
   });
+
+  it("refuses a key the URL would rewrite, rather than sign another one", async () => {
+    await expect(signDirectUpload(r2 as Env, "sites/user/demo/a/./b.bin", { bytes: 4, expiresIn: 900 })).rejects.toThrow();
+  });
 });
 
 async function fixture() {
@@ -131,6 +135,7 @@ describe("uploads into a share", () => {
     ["no JSON", "a.bin", undefined],
     ["no path", "", { bytes: 1 }],
     ["an unsafe path", "..%2Fx", { bytes: 1 }],
+    ["a dot segment", "a%5C.%5Cb.bin", { bytes: 1 }],
     ["the live-reload path", "_gen", { bytes: 1 }],
     ["a zero size", "a.bin", { bytes: 0 }],
   ])("refuses %s without reserving anything", async (_, path, body) => {

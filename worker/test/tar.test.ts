@@ -148,4 +148,25 @@ describe("parseTar", () => {
     };
     await expect(run()).rejects.toBeInstanceOf(TarLimitError);
   });
+
+  // Regression: metadata is read into memory and was capped only by the account's
+  // whole budget, so one PAX header could run the isolate out of memory.
+  it("rejects an oversized metadata entry before reading it, whatever the file cap", async () => {
+    const run = async () => {
+      for await (const _ of parseTar(chunked(header("PaxHeader", 64 * 1024 + 1, "x"), 512))) void _;
+    };
+    await expect(run()).rejects.toThrow(new TarLimitError("metadata entry PaxHeader declares 65537 bytes; max is 65536"));
+  });
+
+  // Regression: entries nobody reads were skipped without being counted, so a
+  // gzip of them could inflate without end.
+  it("counts skipped entries, headers and padding against the total cap", async () => {
+    const archive = tar([{ name: "dir/", body: random(1000), flag: "5" }, { name: "._a", body: random(1000) }, { name: "b", body: "b" }]);
+    const seen: string[] = [];
+    const run = async () => {
+      for await (const e of parseTar(chunked(archive, 512), { maxTotalBytes: 3 * 1024 })) seen.push(e.path);
+    };
+    await expect(run()).rejects.toThrow(new TarLimitError("archive is larger than 3072 bytes"));
+    expect(seen).toEqual(["dir/", "._a"]);
+  });
 });

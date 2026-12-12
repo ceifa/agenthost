@@ -2,7 +2,7 @@
 // merging) → commit generation and access metadata together.
 
 import type { Env } from "./env";
-import { LIMITS, MAX_BUFFERED_BYTES, MAX_FILE_BYTES, MAX_FILES, PUT_CONCURRENCY, WARM } from "./config";
+import { LIMITS, MB, MAX_BUFFERED_BYTES, MAX_FILE_BYTES, MAX_FILES, PUT_CONCURRENCY, WARM } from "./config";
 import {
   generateUsername,
   generateOwnerToken,
@@ -21,6 +21,7 @@ import { gunzipStream } from "./gunzip";
 import { peek, isGzip, isTar, isZip, sniffDocKind } from "./sniff";
 import {
   putUser,
+  getUser,
   getMeta,
   readMeta,
   updateMeta,
@@ -107,7 +108,8 @@ export function safePath(raw: string): string | null {
   const base = p.slice(p.lastIndexOf("/") + 1);
   if (base.startsWith("._") || base === ".DS_Store") return null;
   const segs = p.split("/");
-  if (segs.some((s) => s === ".." || s === "")) return null;
+  // A "." segment would be dropped from a presigned URL, landing on another key than the one stored.
+  if (segs.some((s) => s === ".." || s === "." || s === "")) return null;
   if (p.includes("\0")) return null;
   return p;
 }
@@ -402,8 +404,10 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
     } else {
       // Bare tars are accepted too — only gzipped bodies go through the inflater.
       const stream = mode.gzipped ? gunzipStream(body) : body;
-      // A header declaring more than the account has left fails before its bytes are read.
-      for await (const entry of parseTar(stream, { maxEntrySize: Math.min(MAX_FILE_BYTES, totalBudget) })) {
+      // A header declaring more than the account has left fails before its bytes are read,
+      // and so does an archive whose headers, padding and skipped entries pass it by much.
+      const caps = { maxEntrySize: Math.min(MAX_FILE_BYTES, totalBudget), maxTotalBytes: totalBudget + 64 * MB };
+      for await (const entry of parseTar(stream, caps)) {
         if (entry.type === "symlink" || entry.type === "hardlink") {
           perr = fail(400, `links are not allowed (${entry.path})`);
           break;
@@ -465,17 +469,30 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
   // version read before the stream, so an untouched record costs no second
   // read. Mint an access key only on a share's first publish; redeploys keep
   // the key and visibility so share links keep working.
+  //
+  // A new share is checked against the account once more: a suspension that
+  // landed while the body streamed has no record of it to take down.
   const now = Date.now();
-  const meta = (await updateMeta(env.SITES, username, siteId, (current): SiteMeta => ({
-    ...current,
-    ...(current?.accessKey || current?.keyHash ? {} : { accessKey: generateAccessKey() }),
-    generation: (current?.generation ?? 0) + 1,
-    createdAt: current?.createdAt ?? now,
-    lastDeployAt: now,
-    bytes: totalBytes,
-    fileCount,
-    public: current?.public ?? false,
-  }), seen))!;
+  const meta = await updateMeta(env.SITES, username, siteId, async (current): Promise<SiteMeta | null> => {
+    if (!current && !isNewUser) {
+      const user = await getUser(env.SITES, username);
+      if (!user || user.suspended) return null;
+    }
+    return {
+      ...current,
+      ...(current?.accessKey || current?.keyHash ? {} : { accessKey: generateAccessKey() }),
+      generation: (current?.generation ?? 0) + 1,
+      createdAt: current?.createdAt ?? now,
+      lastDeployAt: now,
+      bytes: totalBytes,
+      fileCount,
+      public: current?.public ?? false,
+    };
+  }, seen);
+  if (!meta) {
+    await discardWritten();
+    return json({ error: "account suspended" }, 403);
+  }
 
   if (ctx) {
     const prefix = sitePrefix(username, siteId);

@@ -258,8 +258,12 @@ tar cf - -C ./dist . | curl -s -X PUT --data-binary @- https://agenthost.page/sh
    for R2 to commit. A new account's record counts as one of the six. **Never buffer the whole archive, nor a whole file:** memory stays
    flat, and on the Free plan's ~10 ms CPU budget the Worker can't afford to touch the
    bytes. A bare tar skips inflation entirely, the cheapest path for large or
-   already-compressed payloads. Reject: paths containing `..`, symlinks, files over the
-   per-file cap, file count over the cap, or total over the effective budget from step 3.
+   already-compressed payloads. Reject: paths containing `..` or `.` segments, symlinks,
+   files over the per-file cap, file count over the cap, or total over the effective budget
+   from step 3. Every byte the parser walks counts too: GNU long-name and PAX headers are
+   read into memory, so each is capped at 64 KiB, and an archive whose headers, padding and
+   skipped entries take it past the budget plus 64 MB stops there, so a gzip of skipped
+   zeros can't keep the inflater running.
 5. **Delete orphans** (replace only): files in the step-3 listing this publish didn't
    write. Paths with an upload in flight are left alone.
 6. **Commit `_sites/{username}/{siteId}`** `{ generation: previous + 1, createdAt (preserve),
@@ -269,7 +273,9 @@ tar cf - -C ./dist . | curl -s -X PUT --data-binary @- https://agenthost.page/sh
    The write is conditional on the version of the record read in step 3 (or on there being
    none, for a new account), so the usual commit is one PUT with no read before it; if
    the record changed while the body streamed, the conditional write fails and the commit
-   re-reads and re-applies, as every other writer does.
+   re-reads and re-applies, as every other writer does. A share's first record is written
+   only after reading the account again: a suspension that landed while the body streamed
+   had no record to take down, so the publish answers 403 and deletes its files instead.
 7. **Respond 200 JSON:**
 
    ```json

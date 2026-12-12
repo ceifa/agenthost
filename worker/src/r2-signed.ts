@@ -27,9 +27,11 @@ function objectUrl(env: Env, key: string): URL {
   if (!env.R2_ACCOUNT_ID || !env.R2_BUCKET_NAME) {
     throw new Error("direct R2 uploads are not configured");
   }
-  return new URL(
-    `https://${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com/${encodeURIComponent(env.R2_BUCKET_NAME)}/${encodePath(key)}`,
-  );
+  const path = `/${encodeURIComponent(env.R2_BUCKET_NAME)}/${encodePath(key)}`;
+  const url = new URL(`https://${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com${path}`);
+  // URL parsing drops "." segments; signing that path would send the bytes to another key.
+  if (url.pathname !== path) throw new Error(`key does not survive as a URL path: ${key}`);
+  return url;
 }
 
 export async function signDirectUpload(

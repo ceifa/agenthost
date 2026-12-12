@@ -4,7 +4,7 @@ import { apexApp } from "../src/apex";
 import { handleAdmin } from "../src/admin";
 import { getMeta, getUser, userUsage } from "../src/storage";
 import { clientIp, sha256Hex } from "../src/ids";
-import { LIMITS, MAX_FILES, PUT_CONCURRENCY } from "../src/config";
+import { LIMITS, MAX_FILES, MB, PUT_CONCURRENCY } from "../src/config";
 import { testBucket } from "./test-bucket";
 import { gzip, header, tar } from "./test-tar";
 
@@ -243,6 +243,25 @@ describe("archive publishing", () => {
     expect(f.records.has("_sites/alice/docs")).toBe(false);
   });
 
+  // Regression: skipped entries counted against nothing, so a gzip of them
+  // inflated until the Worker's CPU limit stopped it.
+  it("stops an archive of skipped entries once it passes the account's remaining budget", async () => {
+    const f = await archiveFixture();
+    f.json("_sites/alice/other", { generation: 1, bytes: LIMITS.free.perUser - MB });
+    const zeros = new Uint8Array(MB);
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(c) {
+        // Each step is a directory entry declaring a MB of contents, never read.
+        c.enqueue(sent % 2 ? zeros : header(`d${sent}/`, MB, "5"));
+        if (++sent > 200) c.close();
+      },
+    });
+    const res = await f.error(await f.post(body));
+    expect(res).toEqual({ status: 413, error: `archive is larger than ${65 * MB} bytes` });
+    expect(sent).toBeLessThan(200);
+  });
+
   it("rejects an archive past the account's remaining budget", async () => {
     const f = await archiveFixture();
     f.json("_sites/alice/other", { generation: 1, bytes: LIMITS.free.perUser - 4 });
@@ -318,6 +337,27 @@ describe("changes committed while a publish is in flight", () => {
     await f.publishing;
     expect((await getMeta(f.bucket, "alice", "docs"))!.pending).toEqual({ "demo.mp4": { bytes: 1000, expiresAt: expect.any(Number) } });
     expect(await userUsage(f.bucket, "alice")).toBe(1006);
+  });
+
+  // Regression: a new share committed after the account was suspended had no
+  // record for the suspension to take down, so it served.
+  it.each([
+    ["suspended", (f: { json: (k: string, v: unknown) => void }) => f.json("_users/alice", { tokenHash: "x", plan: "free", createdAt: 0, suspended: true })],
+    ["deleted", (f: { records: Map<string, unknown> }) => f.records.delete("_users/alice")],
+  ])("does not create a share for an account %s meanwhile", async (_, change) => {
+    const f = await fixture();
+    let release!: () => void;
+    const held = new Promise<void>(resolve => (release = resolve));
+    const body = new ReadableStream<Uint8Array>({
+      async start(c) { c.enqueue(new TextEncoder().encode("# sl")); await held; c.enqueue(new TextEncoder().encode("ow")); c.close(); },
+    });
+    const publishing = f.request(body, { "content-length": "6" });
+    await vi.waitFor(() => expect(f.head).toHaveBeenCalledWith("_sites/alice/docs"));
+    change(f);
+    release();
+    expect(await (await publishing).json()).toEqual({ error: "account suspended" });
+    expect(f.records.has("_sites/alice/docs")).toBe(false);
+    expect([...f.records.keys()].filter(k => k.startsWith("sites/"))).toEqual([]);
   });
 });
 
