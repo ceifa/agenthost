@@ -241,6 +241,35 @@ Same heading twice.
     expect(html).not.toContain('<h1 id="meta">');
   });
 
+  // Regression: a lazy title capture before trailing blanks backtracked over a
+  // long run of spaces, quadratic in the line.
+  it("reads a front-matter title padded with a long run of spaces in linear time", () => {
+    const started = performance.now();
+    const html = renderDoc("docs", "a.md", `---\ntitle: a${" ".repeat(100_000)}b  \n---\nBody\n`, index(["a.md"]));
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(html).toMatch(/<title>a {100000}b · docs<\/title>/);
+  });
+
+  // Regression: marked recurses once per container level with no limit. Deep
+  // blockquotes overflowed the stack (a 500 on every view) and deep lists took
+  // seconds to render.
+  it.each([
+    ["a blockquote", ">".repeat(5000) + " deep"],
+    ["a list", Array.from({ length: 500 }, (_, i) => "  ".repeat(i) + "- deep").join("\n")],
+  ])("shows the source of %s nested past the limit", (_, source) => {
+    const started = performance.now();
+    const html = renderDoc("docs", "a.md", source, index(["a.md"]));
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(html).toContain("This document nests too deeply to render.");
+  });
+
+  it("renders ordinary nesting as it is", () => {
+    const html = renderDoc("docs", "a.md", "> - a\n>   - b\n>     - c\n>       > d\n\n        code\n", index(["a.md"]));
+    expect(html).not.toContain("nests too deeply");
+    expect(html.match(/<ul>/g)).toHaveLength(3);
+    expect(html.match(/<blockquote>/g)).toHaveLength(2);
+  });
+
   it("leaves a leading thematic break alone when it isn't front matter", () => {
     const html = renderDoc("docs", "a.md", "---\n\nIntro\n\n---\n\nMore\n", index(["a.md"]));
     expect(html.match(/<hr>/g)).toHaveLength(2);
@@ -269,7 +298,7 @@ Same heading twice.
     expect(multi).toContain('<script type="speculationrules">');
     expect(multi).toContain('.sidebar a, .pager a');
     expect(multi).toContain('<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>');
-    expect(multi).toContain('<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs">');
+    expect(multi).toContain('<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.esm.min.mjs">');
   });
 
   it("resolves every curated highlight.js language and alias lazily and rejects prototype keys", async () => {

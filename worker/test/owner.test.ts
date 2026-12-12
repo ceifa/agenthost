@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { apexApp } from "../src/apex";
+import { handleAdmin } from "../src/admin";
 import { getMeta, getUser } from "../src/storage";
 import { sha256Hex } from "../src/ids";
 import { testBucket } from "./test-bucket";
@@ -27,6 +28,32 @@ describe("owner token", () => {
   ])("refuses a token with %s", async (_, token, status) => {
     const f = await fixture();
     expect((await f.call("GET", "/shares/docs", undefined, token)).status).toBe(status);
+  });
+
+  // Regression: only publish and prepare were throttled, so one token could loop
+  // LISTs and record writes from as many addresses as it had.
+  it("is throttled per account on every owner call, before any write", async () => {
+    const f = await fixture();
+    const limit = vi.fn(async (_: { key: string }) => ({ success: false }));
+    (f.env as { OWNER_LIMITER: unknown }).OWNER_LIMITER = { limit };
+    for (const [method, path, body] of [
+      ["GET", "/shares", undefined],
+      ["PATCH", "/shares/docs", { public: true }],
+      ["POST", "/shares/docs/key", undefined],
+      ["DELETE", "/shares/docs/files/index.html", undefined],
+      ["PATCH", "/account", { email: "me@x.com" }],
+      ["POST", "/shares/docs/uploads/complete/a.mp4", undefined],
+    ] as const) {
+      const res = await f.call(method, path, body);
+      expect(res.status, `${method} ${path}`).toBe(429);
+      expect(await res.json()).toEqual({ error: "rate limit exceeded — slow down and retry shortly" });
+    }
+    expect(limit.mock.calls.every(([arg]) => arg.key === "alice")).toBe(true);
+    expect(f.put).not.toHaveBeenCalled();
+    expect(f.list).not.toHaveBeenCalled();
+    expect(f.del).not.toHaveBeenCalled();
+    expect((await f.call("GET", "/shares", undefined, "alice.nope")).status).toBe(403);
+    expect(limit).toHaveBeenCalledTimes(6);
   });
 });
 
@@ -63,6 +90,25 @@ describe("/shares", () => {
     const meta = (await getMeta(f.bucket, "alice", "docs"))!;
     expect(meta.keyHash).toBeUndefined();
     expect(meta.accessKey).toBeTruthy();
+  });
+
+  // Regression: each delete subtracted the size it had seen, so two at once
+  // counted one file twice and the share undercounted its storage.
+  it("counts a file once when two deletes of it race", async () => {
+    const f = await fixture();
+    // Both requests find the file before either deletes it.
+    let release!: () => void;
+    const bothFound = new Promise<void>(resolve => (release = resolve));
+    const original = f.del.getMockImplementation()!;
+    f.del.mockImplementation(async key => {
+      await bothFound;
+      return original(key);
+    });
+    const deletes = [f.call("DELETE", "/shares/docs/files/a%20b.css"), f.call("DELETE", "/shares/docs/files/a%20b.css")];
+    await vi.waitFor(() => expect(f.del).toHaveBeenCalledTimes(2));
+    release();
+    await Promise.all(deletes);
+    expect(await getMeta(f.bucket, "alice", "docs")).toMatchObject({ bytes: 2, fileCount: 1 });
   });
 
   it("deletes one file as a new generation, then the whole share", async () => {
@@ -121,4 +167,55 @@ describe("PATCH /account", () => {
     expect(await (await f.call("PATCH", "/account", { email: "me@x.com" })).json()).toEqual({ username: "alice", email: "me@x.com" });
     expect((await getUser(f.bucket, "alice"))!.email).toBe("me@x.com");
   });
+
+  it("cannot undo a suspension that lands while its body is still arriving", async () => {
+    const f = await fixture();
+    let send!: (text: string) => void;
+    let end!: () => void;
+    const body = new ReadableStream<Uint8Array>({ start(ctrl) {
+      send = text => ctrl.enqueue(new TextEncoder().encode(text));
+      end = () => ctrl.close();
+    } });
+    const res = apexApp.fetch(new Request("https://example.com/account", {
+      method: "PATCH", body, headers: { authorization: "Bearer alice.owner", "content-type": "application/json" },
+      ...({ duplex: "half" } as object),
+    }), f.env);
+    send('{"email":"me@x.com"');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect((await handleAdmin(adminSuspend("alice"), f.env)).status).toBe(200);
+    send("}");
+    end();
+    expect(await (await res).json()).toEqual({ error: "account suspended" });
+    expect(await getUser(f.bucket, "alice")).toMatchObject({ suspended: true });
+  });
+
+  it("cannot undo a suspension that lands after the token was checked", async () => {
+    const f = await fixture();
+    const read = f.head.getMockImplementation()!;
+    let reads = 0;
+    f.head.mockImplementation(async (key: string) => {
+      const obj = await read(key);
+      if (key === "_users/alice" && ++reads === 1) {
+        f.json("_users/alice", { tokenHash: await sha256Hex("owner"), plan: "free", createdAt: 0, suspended: true });
+        f.records.get("_users/alice")!.body = "suspended";
+      }
+      return obj;
+    });
+    const res = await f.call("PATCH", "/account", { email: "me@x.com" });
+    expect(res.status).toBe(403);
+    expect(await getUser(f.bucket, "alice")).toMatchObject({ suspended: true });
+    expect((await getUser(f.bucket, "alice"))!.email).toBeUndefined();
+  });
+
+  it("writes nothing when the email is unchanged", async () => {
+    const f = await fixture();
+    expect((await f.call("PATCH", "/account", { email: "me@x.com" })).status).toBe(200);
+    f.put.mockClear();
+    expect((await f.call("PATCH", "/account", { email: "me@x.com" })).status).toBe(200);
+    expect(f.put).not.toHaveBeenCalled();
+  });
+});
+
+const adminSuspend = (username: string) => new Request("http://localhost/admin/api/suspend", {
+  method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ username }),
 });

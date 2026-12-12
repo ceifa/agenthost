@@ -21,6 +21,10 @@ export const MAX_FILES = 1000;
 export const MAX_FILE_BYTES = 5 * GB;
 // A single-file body without Content-Length has to be buffered to learn its size.
 export const MAX_BUFFERED_BYTES = 32 * MB;
+// R2 caps an object's custom metadata, where a share record lives, at 8 KiB.
+// Upload reservations stop growing a record here, which leaves room for the
+// writes that only add to it: a takedown, the sweep.
+export const MAX_RECORD_BYTES = 6 * 1024;
 
 // Past UPLOAD_EXPIRY_MS the sweep deletes a reservation and whatever landed at its path.
 export const UPLOAD_URL_TTL_SECONDS = 15 * 60;
@@ -32,6 +36,11 @@ export const UPLOAD_EXPIRY_MS = 24 * 60 * 60 * 1000;
 // subrequests per invocation and a cron 15 minutes; on the Free plan (50
 // subrequests) lower maxOps to about 40.
 export const SWEEP = { maxOps: 8_000, maxMs: 10 * 60_000 };
+
+// An admin suspension takes shares down until it has spent this many R2
+// operations, then answers `done: false` and the console calls it again. Sized
+// for the Free plan's 50 subrequests; on Paid it can be raised to thousands.
+export const SUSPEND_MAX_OPS = 40;
 
 // A file under no share record is deleted by the sweep once it is this old. A
 // first publish writes its files before its record, and a presigned URL can
@@ -47,7 +56,10 @@ export const CACHE_MAX_BYTES = 512 * MB;
 // in the air, and six is as many connections as one invocation may have open:
 // more would queue inside the runtime, not run.
 export const PUT_CONCURRENCY = 6;
-export const AUTH_COOKIE_PREFIX = "as_auth_";
+// __Host- cookies can't carry Domain=, so no sibling share can plant one here.
+export const AUTH_COOKIE_PREFIX = "__Host-as_auth_";
+// The name cookies were set under before that, still accepted until they expire.
+export const LEGACY_AUTH_COOKIE_PREFIX = "as_auth_";
 export const AUTH_COOKIE_MAX_AGE = 60 * 60 * 24 * 365; // ~1 year, seconds
 
 // Rendered markdown is cached per deploy generation, which a *site* bumps when it

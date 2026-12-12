@@ -3,7 +3,7 @@ import { apexApp } from "../src/apex";
 import { sha256Hex } from "../src/ids";
 import { getMeta } from "../src/storage";
 import { runRetentionSweep } from "../src/sweep";
-import { LIMITS, MAX_FILE_BYTES } from "../src/config";
+import { LIMITS, MAX_FILE_BYTES, MAX_RECORD_BYTES } from "../src/config";
 import { signDirectUpload } from "../src/r2-signed";
 import { testBucket } from "./test-bucket";
 import type { Env } from "../src/env";
@@ -32,6 +32,10 @@ describe("direct R2 upload signing", () => {
     const signed = await signDirectUpload(r2 as Env, "sites/user/demo/video.bin", { bytes: 4, contentType: "video/webm", expiresIn: 900 });
     expect(new URL(signed.url).searchParams.get("X-Amz-SignedHeaders")).toBe("content-length;content-type;host");
     expect(signed.headers).toEqual({ "content-length": "4", "content-type": "video/webm" });
+  });
+
+  it("refuses a key the URL would rewrite, rather than sign another one", async () => {
+    await expect(signDirectUpload(r2 as Env, "sites/user/demo/a/./b.bin", { bytes: 4, expiresIn: 900 })).rejects.toThrow();
   });
 });
 
@@ -91,6 +95,22 @@ describe("uploads into a share", () => {
     expect(await res.json()).toMatchObject({ path: "mídia/vídeo #1.mp4", bytes: 4, fileCount: 1 });
   });
 
+  // Regression: reservations grew the record without bound, so an owner could
+  // fill R2's metadata limit and leave a takedown no room to write.
+  it("keeps the record under its size budget however long the pending paths", async () => {
+    const f = await fixture();
+    const long = (i: number) => encodeURIComponent(`${i}`.padEnd(500, "€"));
+    let refused: Response | undefined;
+    for (let i = 0; i < 20 && !refused; i++) {
+      const res = await f.call("POST", `/shares/demo/uploads/prepare/${long(i)}`, { bytes: 1 });
+      if (res.status !== 200) refused = res;
+    }
+    expect(refused?.status).toBe(413);
+    expect(await refused!.json()).toEqual({ error: expect.stringContaining("too many uploads pending") });
+    const json = f.records.get("_sites/alice/demo")!.customMetadata!.json!;
+    expect(new TextEncoder().encode(json).length).toBeLessThanOrEqual(MAX_RECORD_BYTES);
+  });
+
   it("deletes an upload whose size doesn't match the reservation", async () => {
     const f = await fixture();
     await f.call("POST", "/shares/demo/uploads/prepare/video.mp4", { bytes: 4 });
@@ -131,6 +151,7 @@ describe("uploads into a share", () => {
     ["no JSON", "a.bin", undefined],
     ["no path", "", { bytes: 1 }],
     ["an unsafe path", "..%2Fx", { bytes: 1 }],
+    ["a dot segment", "a%5C.%5Cb.bin", { bytes: 1 }],
     ["the live-reload path", "_gen", { bytes: 1 }],
     ["a zero size", "a.bin", { bytes: 0 }],
   ])("refuses %s without reserving anything", async (_, path, body) => {

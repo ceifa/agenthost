@@ -2,7 +2,7 @@
 // exact-size PUT to the file's final key; the bytes travel client → R2 and never
 // cross the Worker. Completing checks the object and commits a new generation.
 
-import { LIMITS, MAX_FILE_BYTES, MAX_FILES, UPLOAD_EXPIRY_MS, UPLOAD_URL_TTL_SECONDS } from "./config";
+import { LIMITS, MAX_FILE_BYTES, MAX_FILES, MAX_RECORD_BYTES, UPLOAD_EXPIRY_MS, UPLOAD_URL_TTL_SECONDS } from "./config";
 import { ownedShare, readJson, requireOwner, type AppContext } from "./auth";
 import { committedFiles, listAll, shareUsage, siteFileKey, sitePrefix, updateMeta, userUsage, RESERVED_FILE, type SiteMeta } from "./storage";
 import { clientIp, generateAccessKey, metaUrl, sanitizeSiteId, siteHost } from "./ids";
@@ -69,14 +69,19 @@ export async function createUpload(c: AppContext): Promise<Response> {
       refusal = c.json({ error: `account storage exceeded (plan ${owner.user.plan})` }, 413);
       return null;
     }
+    pending[path] = { bytes, expiresAt: now + UPLOAD_EXPIRY_MS };
+    const next = { ...meta, pending };
+    if (new TextEncoder().encode(JSON.stringify(next)).length > MAX_RECORD_BYTES) {
+      refusal = c.json({ error: "too many uploads pending on this share; complete them before reserving more" }, 413);
+      return null;
+    }
     try {
       upload ??= await signDirectUpload(c.env, key, { bytes, contentType: contentType?.toLowerCase(), expiresIn: UPLOAD_URL_TTL_SECONDS });
     } catch (error) {
       refusal = c.json({ error: error instanceof Error ? error.message : "direct R2 uploads are not configured" }, 503);
       return null;
     }
-    pending[path] = { bytes, expiresAt: now + UPLOAD_EXPIRY_MS };
-    return { ...meta, pending };
+    return next;
   });
   if (!meta || !upload) return refusal!;
   return c.json({

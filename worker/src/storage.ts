@@ -83,12 +83,13 @@ export async function readMeta(b: R2Bucket, u: string, s: string): Promise<MetaV
   return metaVersion(await b.head(metaKey(u, s)));
 }
 export const getUser = (b: R2Bucket, u: string) => getJson<UserRecord>(b, userKey(u));
+// Only for minting an account; a change to one goes through updateUser.
 export const putUser = async (b: R2Bucket, u: string, rec: UserRecord): Promise<void> => { await putJson(b, userKey(u), rec); };
 
-// Thrown when a share record changed under every attempt to update it.
+// Thrown when a record changed under every attempt to update it.
 export class RecordBusyError extends Error {
-  constructor(username: string, siteId: string) {
-    super(`share ${username}/${siteId} is being changed by other requests; retry`);
+  constructor(username: string, siteId?: string) {
+    super(`${siteId === undefined ? `account ${username}` : `share ${username}/${siteId}`} is being changed by other requests; retry`);
     this.name = "RecordBusyError";
   }
 }
@@ -130,6 +131,25 @@ export async function updateMeta(
     }
   }
   throw new RecordBusyError(u, s);
+}
+
+// updateMeta for an account record, so an owner request that read the account
+// before the admin suspended it, changed its plan or renamed it cannot write
+// the old version back.
+export async function updateUser(
+  b: R2Bucket,
+  u: string,
+  change: (current: UserRecord | null) => UserRecord | null,
+): Promise<UserRecord | null> {
+  const key = userKey(u);
+  for (let attempt = 0; attempt < UPDATE_ATTEMPTS; attempt++) {
+    const obj = await b.head(key);
+    const json = obj?.customMetadata?.json;
+    const next = change(json ? JSON.parse(json) as UserRecord : null);
+    if (!next) return null;
+    if (await putJson(b, key, next, obj ? { etagMatches: obj.etag } : { etagDoesNotMatch: "*" })) return next;
+  }
+  throw new RecordBusyError(u);
 }
 
 export async function* objectPages(b: R2Bucket, prefix: string): AsyncGenerator<R2Objects> {
@@ -233,6 +253,14 @@ export async function deleteKeys(b: R2Bucket, keys: string[]): Promise<void> {
 export function committedFiles(objects: R2Object[], username: string, siteId: string, meta: SiteMeta | null): R2Object[] {
   const pending = new Set(Object.keys(meta?.pending ?? {}).map(p => siteFileKey(username, siteId, p)));
   return objects.filter(o => !pending.has(o.key));
+}
+
+// What a share holds now, from a fresh listing. Called inside updateMeta, so
+// each attempt counts against the record it writes: a write committed between
+// an earlier read and this one is counted, and none is counted twice.
+export async function countShare(b: R2Bucket, username: string, siteId: string, meta: SiteMeta): Promise<{ bytes: number; fileCount: number }> {
+  const files = committedFiles(await listAll(b, sitePrefix(username, siteId)), username, siteId, meta);
+  return { bytes: files.reduce((n, o) => n + o.size, 0), fileCount: files.length };
 }
 
 // Stored bytes plus uploads still reserved.

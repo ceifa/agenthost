@@ -7,8 +7,11 @@ dist/
 worker/worker-configuration.d.ts
 *.log
 .DS_Store
-.dev.vars
-deploy.env
+.dev.vars*
+.env
+.env.*
+deploy.env*
+!*.example
 worker/wrangler.deploy.json
 
 # generated modules: browser scripts and the skill (see worker/scripts/build-client.mjs)

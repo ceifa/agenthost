@@ -4,7 +4,7 @@ import { apexApp } from "../src/apex";
 import { handleAdmin } from "../src/admin";
 import { getMeta, getUser, userUsage } from "../src/storage";
 import { clientIp, sha256Hex } from "../src/ids";
-import { LIMITS, MAX_FILES, PUT_CONCURRENCY } from "../src/config";
+import { LIMITS, MAX_FILES, MB, PUT_CONCURRENCY } from "../src/config";
 import { testBucket } from "./test-bucket";
 import { gzip, header, tar } from "./test-tar";
 
@@ -243,6 +243,25 @@ describe("archive publishing", () => {
     expect(f.records.has("_sites/alice/docs")).toBe(false);
   });
 
+  // Regression: skipped entries counted against nothing, so a gzip of them
+  // inflated until the Worker's CPU limit stopped it.
+  it("stops an archive of skipped entries once it passes the account's remaining budget", async () => {
+    const f = await archiveFixture();
+    f.json("_sites/alice/other", { generation: 1, bytes: LIMITS.free.perUser - MB });
+    const zeros = new Uint8Array(MB);
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(c) {
+        // Each step is a directory entry declaring a MB of contents, never read.
+        c.enqueue(sent % 2 ? zeros : header(`d${sent}/`, MB, "5"));
+        if (++sent > 200) c.close();
+      },
+    });
+    const res = await f.error(await f.post(body));
+    expect(res).toEqual({ status: 413, error: `archive is larger than ${65 * MB} bytes` });
+    expect(sent).toBeLessThan(200);
+  });
+
   it("rejects an archive past the account's remaining budget", async () => {
     const f = await archiveFixture();
     f.json("_sites/alice/other", { generation: 1, bytes: LIMITS.free.perUser - 4 });
@@ -298,7 +317,7 @@ describe("changes committed while a publish is in flight", () => {
 
   it("keeps a takedown", async () => {
     const f = await slowPublish();
-    const res = await handleAdmin(new Request("https://admin.example.com/admin/api/takedown", {
+    const res = await handleAdmin(new Request("http://localhost/admin/api/takedown", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ username: "alice", siteId: "docs" }),
     }), f.env);
     expect(res.status).toBe(200);
@@ -352,13 +371,15 @@ describe("a publish that fails after writing files", () => {
     expect(files(f)).toEqual([]);
   });
 
-  it("keeps the files of a share that already exists", async () => {
+  // Regression: files a failed publish added to an existing share stayed, with
+  // no record counting them, so the quota could be passed one failure at a time.
+  it("keeps a share that already exists as it was, counting what it overwrote", async () => {
     const f = await fixture();
     f.json("_sites/alice/docs", { generation: 1, public: false, accessKey: "key", bytes: 2, fileCount: 1, createdAt: 0, lastDeployAt: 0 });
     f.records.set("sites/alice/docs/index.html", { body: "hi" });
     expect((await f.request(broken())).status).toBe(400);
-    expect(files(f)).toContain("sites/alice/docs/index.html");
-    expect((await getMeta(f.bucket, "alice", "docs"))!.generation).toBe(1);
+    expect(files(f)).toEqual(["sites/alice/docs/index.html"]);
+    expect(await getMeta(f.bucket, "alice", "docs")).toMatchObject({ generation: 1, bytes: 5, fileCount: 1 });
   });
 
   it("keeps the files if the share came to exist while it was failing", async () => {
@@ -366,13 +387,34 @@ describe("a publish that fails after writing files", () => {
     const originalDelete = f.del.getMockImplementation()!;
     f.head.mockImplementation(async (key: string) => {
       // Another request commits the share between this one's first look and its cleanup.
-      if (key === "_sites/alice/docs" && f.put.mock.calls.length) f.json("_sites/alice/docs", { generation: 1, bytes: 1, fileCount: 1 });
+      if (key === "_sites/alice/docs" && f.put.mock.calls.length && !f.records.has(key)) f.json("_sites/alice/docs", { generation: 1, bytes: 1, fileCount: 1 });
       const value = f.records.get(key);
       return value ? { customMetadata: value.customMetadata, etag: `etag:${value.body}` } as never : null;
     });
     expect((await f.request(broken())).status).toBe(400);
     expect(files(f)).toContain("sites/alice/docs/big.bin");
+    // Regression: they stayed with the other request's count of 1 byte.
+    const stored = files(f).reduce((n, k) => n + f.records.get(k)!.body.length, 0);
+    expect(await getMeta(f.bucket, "alice", "docs")).toMatchObject({ bytes: stored, fileCount: files(f).length });
     f.del.mockImplementation(originalDelete);
+  });
+});
+
+describe("publish commit", () => {
+  // Regression: the commit wrote totals from the listing taken before the body
+  // streamed, so a file another request committed meanwhile went uncounted.
+  it("counts a file committed by another request while the body streamed", async () => {
+    const f = await fixture();
+    const put = f.put.getMockImplementation()!;
+    f.put.mockImplementation(async (key, body, opts) => {
+      if (key === "sites/alice/docs/index.html" && !f.records.has("_sites/alice/docs")) {
+        f.records.set("sites/alice/docs/late.md", { body: "12345" });
+        f.json("_sites/alice/docs", { generation: 1, public: false, accessKey: "key", bytes: 5, fileCount: 1, createdAt: 0, lastDeployAt: 0 });
+      }
+      return put(key, body, opts);
+    });
+    expect((await f.request(tar([{ name: "index.html", body: "<p>hi" }]))).status).toBe(200);
+    expect(await getMeta(f.bucket, "alice", "docs")).toMatchObject({ generation: 2, bytes: 10, fileCount: 2, accessKey: "key" });
   });
 });
 
@@ -385,6 +427,19 @@ describe("new anonymous accounts", () => {
     expect(await res.json()).toEqual({ error: "too many new accounts right now — retry shortly, or send the ownerToken you already have" });
     expect(f.put).not.toHaveBeenCalled();
     expect(f.head).not.toHaveBeenCalled();
+  });
+
+  // Regression: two addresses could spend the one shared budget for everyone.
+  it("hold one caller to its own share of the budget without spending it", async () => {
+    const f = await fixture();
+    const shared = vi.fn(async () => ({ success: true }));
+    const perIp = vi.fn(async () => ({ success: false }));
+    Object.assign(f.env, { SIGNUP_LIMITER: { limit: shared }, SIGNUP_IP_LIMITER: { limit: perIp } });
+    const res = await handlePublish(new Request("https://example.com/shares/x", { method: "PUT", body: "# hi", headers: { "cf-connecting-ip": "203.0.113.7" } }), f.env, "x");
+    expect(res.status).toBe(429);
+    expect(perIp.mock.calls).toEqual([[{ key: "203.0.113.7" }]]);
+    expect(shared).not.toHaveBeenCalled();
+    expect(f.put).not.toHaveBeenCalled();
   });
 
   it("do not hold back an account that already has its token", async () => {

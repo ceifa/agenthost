@@ -65,7 +65,9 @@ export function isValidUsername(name: string): boolean {
 }
 
 export function sanitizeSiteId(raw: string | undefined | null): string | null {
-  if (!raw) return null;
+  // The trim below backtracks quadratically over a long run of dashes, so a raw
+  // id far past the cap is refused before it runs.
+  if (!raw || raw.length > 128) return null;
   // The id is half of one DNS label. A dot would split it into two, and the
   // wildcard certificate covers a single level, so `report.md` becomes `report-md`.
   const s = raw.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-").replace(/^-+|-+$/g, "");

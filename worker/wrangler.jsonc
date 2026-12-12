@@ -16,7 +16,11 @@
     // One key for everyone: how many anonymous accounts may be created per minute
     // (per Cloudflare location). A new account is a fresh free quota, so this, not
     // the per-IP limit, is the ceiling on storage handed to strangers.
-    { "name": "SIGNUP_LIMITER", "namespace_id": "1003", "simple": { "limit": 30, "period": 60 } }
+    { "name": "SIGNUP_LIMITER", "namespace_id": "1003", "simple": { "limit": 60, "period": 60 } },
+    // Per verified owner token, not per IP: every call of the owner API.
+    { "name": "OWNER_LIMITER", "namespace_id": "1004", "simple": { "limit": 120, "period": 60 } },
+    // Per IP, checked before SIGNUP_LIMITER so one caller can't spend the shared budget.
+    { "name": "SIGNUP_IP_LIMITER", "namespace_id": "1005", "simple": { "limit": 3, "period": 60 } }
   ],
   "assets": {
     // landing/dist + admin/dist are copied into ../public by the build step.
@@ -32,6 +36,9 @@
     { "pattern": "agenthost.page/*", "zone_name": "agenthost.page" },
     { "pattern": "*.agenthost.page/*", "zone_name": "agenthost.page" }
   ],
+  // wrangler dev otherwise rewrites every request to the first route's host, and
+  // DEV_MODE only counts on a request to localhost (src/auth.ts isLocalDev).
+  "dev": { "host": "localhost" },
   "triggers": {
     // nightly retention sweep: delete shares idle past their plan's
     // retention window (see worker/src/config.ts).

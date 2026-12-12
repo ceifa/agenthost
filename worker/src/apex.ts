@@ -6,7 +6,7 @@ import { Hono } from "hono";
 import type { Env } from "./env";
 import { handlePublish, routeFilePath, safePath } from "./publish";
 import { ownedShare, readJson, requireOwner, type AppContext } from "./auth";
-import { deleteSite, listSitesPage, putUser, siteFileKey, updateMeta, RecordBusyError, type SiteMeta } from "./storage";
+import { countShare, deleteSite, listSitesPage, siteFileKey, updateMeta, updateUser, RecordBusyError, type SiteMeta } from "./storage";
 import { generateAccessKey, metaUrl, siteHost } from "./ids";
 import { llmsTxt } from "./llms";
 import { skillFile } from "./skill";
@@ -105,12 +105,13 @@ app.delete("/shares/:id/files/*", async (c) => {
   const object = path && !meta.pending?.[path] ? await c.env.SITES.head(siteFileKey(owner.username, id, path)) : null;
   if (!object) return c.json({ error: "file not found" }, 404);
   await c.env.SITES.delete(object.key);
-  const next = await updateMeta(c.env.SITES, owner.username, id, current => current && {
+  // Recounted from a listing taken for each attempt: two deletes of one file
+  // must not both subtract it, and a write committed meanwhile must count.
+  const next = await updateMeta(c.env.SITES, owner.username, id, async current => current && {
     ...current,
     generation: current.generation + 1,
     lastDeployAt: Date.now(),
-    bytes: Math.max(0, current.bytes - object.size),
-    fileCount: Math.max(0, current.fileCount - 1),
+    ...(await countShare(c.env.SITES, owner.username, id, current)),
   });
   if (!next) return c.json({ error: "share not found" }, 404);
   return c.json(describe(c, owner.username, id, next));
@@ -118,13 +119,20 @@ app.delete("/shares/:id/files/*", async (c) => {
 
 // Attach an unverified recovery/abuse email to the account.
 app.patch("/account", async (c) => {
+  // The body before the account: a body sent slowly must not hold on to a
+  // record the admin changes meanwhile.
+  const email = (await readJson(c))?.email;
   const owner = await requireOwner(c);
   if (owner instanceof Response) return owner;
-  const email = (await readJson(c))?.email;
   if (typeof email !== "string" || email.length > 254 || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
     return c.json({ error: "valid email required" }, 400);
   }
-  await putUser(c.env.SITES, owner.username, { ...owner.user, email });
+  let refusal = null as string | null;
+  await updateUser(c.env.SITES, owner.username, current => {
+    refusal = !current || current.tokenHash !== owner.user.tokenHash ? "invalid owner token" : current.suspended ? "account suspended" : null;
+    return refusal || current!.email === email ? null : { ...current!, email };
+  });
+  if (refusal) return c.json({ error: refusal }, 403);
   return c.json({ username: owner.username, email });
 });
 

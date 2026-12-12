@@ -21,7 +21,7 @@ export interface TarEntry {
   body: ReadableStream<Uint8Array>;
 }
 
-/** Thrown when an entry's declared size exceeds the configured cap. */
+/** Thrown when an entry's declared size, or the archive's running total, exceeds a cap. */
 export class TarLimitError extends Error {
   constructor(message: string) {
     super(message);
@@ -31,6 +31,8 @@ export class TarLimitError extends Error {
 
 const BLOCK = 512;
 const TAIL_MAX = 1024 * 1024;
+// Real GNU long-name and PAX records are a few hundred bytes.
+const MAX_META = 64 * 1024;
 
 /** Pulls exactly-sized byte runs out of a chunked ReadableStream. */
 class ByteReader {
@@ -138,8 +140,8 @@ function readOctal(b: Uint8Array, off: number, len: number): number {
   }
   const s = readString(b, off, len).trim();
   if (!s) return 0;
-  const v = parseInt(s, 8);
-  return Number.isFinite(v) ? v : 0;
+  // Digits only: parseInt would take a sign, and a negative size undoes the caps.
+  return /^[0-7]+$/.test(s) ? parseInt(s, 8) : 0;
 }
 
 /** Parse PAX extended-header records ("<len> key=value\n"). */
@@ -222,9 +224,10 @@ class EntryBody {
  */
 export async function* parseTar(
   stream: ReadableStream<Uint8Array>,
-  opts: { maxEntrySize?: number } = {},
+  opts: { maxEntrySize?: number; maxTotalBytes?: number } = {},
 ): AsyncGenerator<TarEntry> {
   const r = new ByteReader(stream);
+  let consumed = 0;
   let gnuLongName: string | null = null;
   let paxPath: string | null = null;
 
@@ -248,16 +251,20 @@ export async function* parseTar(
       const size = readOctal(header, 124, 12);
       const typeflag = String.fromCharCode(header[156]!);
 
-      // Cap the declared size before reading the body. Applies to every entry:
-      // metadata (GNU long-name / PAX) is read into memory, so an inflated size
-      // there is the OOM vector, and a file's is the caller's per-file limit.
+      // Cap the declared size before reading the body: the caller's per-file limit.
       if (opts.maxEntrySize !== undefined && size > opts.maxEntrySize) {
         throw new TarLimitError(`entry ${name || "?"} declares ${size} bytes; max is ${opts.maxEntrySize}`);
       }
       const padding = Math.ceil(size / BLOCK) * BLOCK - size;
+      // Every entry counts, skipped ones too, or a gzip of skipped zeros inflates without end.
+      consumed += BLOCK + size + padding;
+      if (opts.maxTotalBytes !== undefined && consumed > opts.maxTotalBytes) {
+        throw new TarLimitError(`archive is larger than ${opts.maxTotalBytes} bytes`);
+      }
 
-      // Metadata-only entries that rename the *next* real entry. Small, so read whole.
+      // Metadata-only entries that rename the *next* real entry. Read whole, so capped small.
       if (typeflag === "L" || typeflag === "K" || typeflag === "x" || typeflag === "g") {
+        if (size > MAX_META) throw new TarLimitError(`metadata entry ${name || "?"} declares ${size} bytes; max is ${MAX_META}`);
         const body = size > 0 ? await r.read(size) : new Uint8Array(0);
         if (!body || body.length < size) throw new Error("truncated tar entry");
         await r.skip(padding);

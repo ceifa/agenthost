@@ -13,7 +13,7 @@
 
 import type { Env } from "./env";
 import { LIMITS, ORPHAN_GRACE_MS, SWEEP } from "./config";
-import { allFiles, allSiteRecords, allVisits, deleteKeys, deleteSite, listUsersPage, paginate, siteFileKey, updateMeta, userKey, type SiteMeta } from "./storage";
+import { allFiles, allSiteRecords, allVisits, countShare, deleteKeys, deleteSite, listUsersPage, objectPages, paginate, siteFileKey, sitePrefix, updateMeta, userKey, visitKey, type SiteMeta } from "./storage";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // Long enough that an account mid-first-publish is never mistaken for an empty one.
@@ -32,6 +32,7 @@ export interface SweepResult {
   complete: boolean; // false: the budget ran out and the next run carries on
   unowned: number; // share and visit rows whose account record is gone; left alone
   orphans: number; // files under no share record, deleted
+  errors: number; // shares a write failed on; the next run tries them again
 }
 
 // Hands out one owner's rows at a time from a listing sorted by owner.
@@ -79,6 +80,22 @@ function counted(bucket: R2Bucket): { bucket: R2Bucket; spent: () => number } {
 const expiredUploads = (meta: SiteMeta, now: number) =>
   Object.entries(meta.pending ?? {}).filter(([, p]) => p.expiresAt < now).map(([path]) => path);
 
+// A taken-down share past retention loses its files and visit but keeps its
+// record: deleting it would free the address for the owner's next PUT.
+async function emptyTakenDown(bucket: R2Bucket, username: string, siteId: string): Promise<void> {
+  for await (const page of objectPages(bucket, sitePrefix(username, siteId))) {
+    await deleteKeys(bucket, page.objects.map(o => o.key));
+  }
+  await bucket.delete(visitKey(username, siteId));
+  // Recounted, not zeroed: a publish that landed after the listing above keeps
+  // its files counted, and a later run empties them.
+  await updateMeta(bucket, username, siteId, async current => {
+    if (!current) return null;
+    const { pending: _, ...rest } = current;
+    return { ...rest, ...(await countShare(bucket, username, siteId, rest)) };
+  });
+}
+
 // Files with no share record: a first publish that failed or was cut off after
 // writing them, a presigned URL used after its share was deleted, a delete that
 // died halfway. No quota counts them and no share's retention reaches them, so
@@ -123,6 +140,7 @@ export async function runRetentionSweep(env: Env, now: number, budget = SWEEP): 
   let deletedCount = 0;
   let oddlyNamed = 0;
   let orphans = 0;
+  let errors = 0;
   const recordDelete = (name: string) => {
     deletedCount++;
     // Bound cron logs as well as the inventory. Counts still cover every item.
@@ -131,7 +149,7 @@ export async function runRetentionSweep(env: Env, now: number, budget = SWEEP): 
   const shares = new ByOwner(plainOnly(allSiteRecords(bucket), () => oddlyNamed++));
   const visits = new ByOwner(plainOnly(allVisits(bucket), () => oddlyNamed++));
   const result = (complete: boolean): SweepResult => ({
-    checked, deleted, deletedCount, ops: spent(), complete, unowned: shares.skipped + visits.skipped + oddlyNamed, orphans,
+    checked, deleted, deletedCount, ops: spent(), complete, unowned: shares.skipped + visits.skipped + oddlyNamed, orphans, errors,
   });
 
   for await (const { username, user } of paginate(cursor => listUsersPage(bucket, cursor))) {
@@ -144,26 +162,43 @@ export async function runRetentionSweep(env: Env, now: number, budget = SWEEP): 
       // is not judged empty on a half-read list.
       if (exhausted()) return result(false);
       checked++;
-      const lastActive = Math.max(meta.lastDeployAt, visited.get(siteId) ?? 0);
-      if (now - lastActive > days * DAY_MS) {
-        await deleteSite(bucket, username, siteId);
-        recordDelete(`${username}/${siteId}`);
-        continue;
-      }
-      kept++;
-      // An abandoned upload may still have landed at its path: delete both.
-      const expired = expiredUploads(meta, now);
-      if (expired.length) {
-        await bucket.delete(expired.map(path => siteFileKey(username, siteId, path)));
-        for (const path of expired) recordDelete(`upload:${username}/${siteId}/${path}`);
-        // Against the record as it is now: the listing above is a snapshot, and a
-        // path reserved again since then keeps its new reservation.
-        await updateMeta(bucket, username, siteId, current => {
-          if (!current) return null;
-          const pending = { ...current.pending };
-          for (const path of expired) if (pending[path] && pending[path].expiresAt < now) delete pending[path];
-          return { ...current, pending };
-        });
+      // One share's failure, a record kept busy or an R2 error, must not stop
+      // the run for every account after it.
+      try {
+        const lastActive = Math.max(meta.lastDeployAt, visited.get(siteId) ?? 0);
+        if (now - lastActive > days * DAY_MS) {
+          if (meta.tombstone) {
+            kept++;
+            if (meta.bytes || meta.fileCount || Object.keys(meta.pending ?? {}).length) {
+              await emptyTakenDown(bucket, username, siteId);
+              recordDelete(`files:${username}/${siteId}`);
+            }
+            continue;
+          }
+          await deleteSite(bucket, username, siteId);
+          recordDelete(`${username}/${siteId}`);
+          continue;
+        }
+        kept++;
+        // An abandoned upload may still have landed at its path: delete both.
+        const expired = expiredUploads(meta, now);
+        if (expired.length) {
+          await bucket.delete(expired.map(path => siteFileKey(username, siteId, path)));
+          for (const path of expired) recordDelete(`upload:${username}/${siteId}/${path}`);
+          // Against the record as it is now: the listing above is a snapshot, and a
+          // path reserved again since then keeps its new reservation.
+          await updateMeta(bucket, username, siteId, current => {
+            if (!current) return null;
+            const pending = { ...current.pending };
+            for (const path of expired) if (pending[path] && pending[path].expiresAt < now) delete pending[path];
+            return { ...current, pending };
+          });
+        }
+      } catch (error) {
+        errors++;
+        // Not judged empty: the share may still be there.
+        kept++;
+        console.error(`retention sweep: ${username}/${siteId} failed:`, error);
       }
     }
     if (user.plan === "free" && kept === 0 && now - user.createdAt > EMPTY_ACCOUNT_DAYS * DAY_MS) {

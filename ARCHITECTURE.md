@@ -46,7 +46,8 @@ uniqueness-race that would otherwise need a Durable Object).
   no purge API, no mixed assets.
 - **Cloudflare Access** — founder-only auth in front of the admin (`admin.agenthost.page`).
   The Worker verifies the Access JWT and the request's origin (§6.6).
-- **Rate limiting** — per-IP Workers rate-limit bindings on publishes and uploads. No DO.
+- **Rate limiting** — Workers rate-limit bindings: per IP on publishes, uploads and
+  signups, per account on the owner API. No DO.
 - **Wildcard DNS + Worker route** — proxied `*` A-record (`192.0.2.1` dummy) + route
   `*.agenthost.page/*`. Free Universal SSL covers the **single-level** wildcard
   `*.agenthost.page` on all plans (verified — no Enterprise/ACM needed).
@@ -125,8 +126,12 @@ The share record is the per-share bookkeeping the **retention sweep** and **per-
 read (§9). User usage is *derived* by summing each share's `bytes` plus its `pending` upload
 reservations — there is no mutable
 usage counter (we have no Durable Object for atomic increments, so summing the source of
-truth avoids a race; a small over-shoot from concurrent deploys is acceptable and
-self-corrects next publish).
+truth avoids a race). The price: publishes and upload reservations of one account, to
+different shares or to the same one, each check against a snapshot of the others, so N of
+them at once can store
+up to N times what is left of the quota, and nothing takes it back. Accepted: the per-caller
+rate limits bound N, R2 storage is cheap, and an account-wide counter would put a
+contended conditional write on every publish.
 
 **Overwrite-in-place, with a deploy generation for cache invalidation.** Files are written
 to a stable key and overwritten on redeploy (only the current copy is stored — no version
@@ -154,10 +159,12 @@ entries — globally, with no purge API. See §6.
 **Compact, directly listable metadata.** Small control records (shares and users)
 store their JSON once in R2 `customMetadata.json`; the body is only a version stamp (below).
 `R2.list({ include: ["customMetadata"] })` returns these records without per-object GETs.
-Every record must fit R2's metadata limit; the free-form fields are the email (≤ 254
-characters) and pending upload paths (≤ 512 characters, at most one per file a share
-may hold). The same PUT maintains the object and its index; there is no
-second index object or paid database.
+Every record must fit R2's 8 KiB metadata limit. An account's only free-form field is the
+email (≤ 254 characters); a share's record grows with its pending upload paths (≤ 512
+characters each), which alone could pass the limit in about a dozen, so a reservation that
+would take the record's JSON past 6 KiB (`MAX_RECORD_BYTES`) is refused with 413. The rest
+is headroom for writes that add to a record, a takedown or the sweep. The same PUT
+maintains the object and its index; there is no second index object or paid database.
 
 Older layouts (nested `sites/{u}/{s}/_meta` + `_gen`, JSON bodies, `legacySiteIds`) were
 migrated in one pass on 2026-10-18 and are no longer read. The accepted
@@ -187,6 +194,13 @@ and re-applies the change, a few times, then answers 503. R2 derives an etag fro
 object's body, and a record's JSON lives in its metadata, so each write also puts a fresh
 random stamp in the body: without it every version would share the etag of the empty
 string. Records written before this have an empty body; the first write stamps them.
+
+Account records have the same problem and the same fix. `PATCH /account` used to write
+back the record it verified the token against, so a request whose body arrived slowly
+could land after the admin's suspension, plan change or rename and undo it. Every change
+to an existing account now goes through `updateUser`, the same conditional loop;
+`PATCH /account` reads its body before the account and refuses inside the change if the
+account was suspended or its token replaced meanwhile. `putUser` only mints new accounts.
 
 The publish commits its own `generation`, `bytes` and `fileCount` on top of whatever the
 record holds at that moment, so access state (`accessKey`, `public`, `tombstone`) and
@@ -258,8 +272,12 @@ tar cf - -C ./dist . | curl -s -X PUT --data-binary @- https://agenthost.page/sh
    for R2 to commit. A new account's record counts as one of the six. **Never buffer the whole archive, nor a whole file:** memory stays
    flat, and on the Free plan's ~10 ms CPU budget the Worker can't afford to touch the
    bytes. A bare tar skips inflation entirely, the cheapest path for large or
-   already-compressed payloads. Reject: paths containing `..`, symlinks, files over the
-   per-file cap, file count over the cap, or total over the effective budget from step 3.
+   already-compressed payloads. Reject: paths containing `..` or `.` segments, symlinks,
+   files over the per-file cap, file count over the cap, or total over the effective budget
+   from step 3. Every byte the parser walks counts too: GNU long-name and PAX headers are
+   read into memory, so each is capped at 64 KiB, and an archive whose headers, padding and
+   skipped entries take it past the budget plus 64 MB stops there, so a gzip of skipped
+   zeros can't keep the inflater running.
 5. **Delete orphans** (replace only): files in the step-3 listing this publish didn't
    write. Paths with an upload in flight are left alone.
 6. **Commit `_sites/{username}/{siteId}`** `{ generation: previous + 1, createdAt (preserve),
@@ -269,7 +287,10 @@ tar cf - -C ./dist . | curl -s -X PUT --data-binary @- https://agenthost.page/sh
    The write is conditional on the version of the record read in step 3 (or on there being
    none, for a new account), so the usual commit is one PUT with no read before it; if
    the record changed while the body streamed, the conditional write fails and the commit
-   re-reads and re-applies, as every other writer does.
+   re-reads and re-applies, as every other writer does. The account is not read again
+   at commit: a publish already streaming when its account is suspended can still create
+   one share, which the admin takes down like any other. Checking would put an R2 round
+   trip on every new share.
 7. **Respond 200 JSON:**
 
    ```json
@@ -310,7 +331,11 @@ tar cf - -C ./dist . | curl -s -X PUT --data-binary @- https://agenthost.page/sh
 The PUT lands on the live key, before completion. A reader who misses the cache in that
 window gets the new file a little early — the same non-atomic window publish already
 accepts; staging plus a server-side copy would double the writes of a 5 GB file to close
-it. An upload never completed is deleted by the sweep, with its reservation, after a day.
+it. A presigned URL also keeps working for its 15 minutes whatever happens to the file, so
+an owner who deletes a file it just uploaded can put it back where no record counts it.
+Accepted: it stores bytes on the owner's own share, one URL at a time, and refusing fresh
+deletes would make every agent that cleans up after a publish wait 15 minutes. An upload
+never completed is deleted by the sweep, with its reservation, after a day.
 Presigning needs a bucket-scoped R2 S3 key as Worker secrets. R2 caps a single PUT at 5 GB,
 which is the paid per-file cap.
 
@@ -371,13 +396,17 @@ Worker on `*.agenthost.page/*`, `run_worker_first` enabled:
      was public, and the record copy above, kept in the Cache API
      (`https://as-hints.internal/{username}/{siteId}`). It is rewritten by every fresh
      record read, by the `/_gen` poll (so the reload that follows a publish starts from
-     the new generation), and by every record write. With a hint, the
-     route and body caches are asked under its generation and R2 only for what they lack.
-     Without one, this location has not served the share lately, so the caches are
-     skipped and the files are read straight from R2.
-   - **Who gets it**: a request carrying `?k` or this share's cookie, or any request when
-     the hint says the share is public. A request with nothing to offer starts nothing,
-     so probing private or nonexistent shares costs the one record read it always did.
+     the new generation), and by every record write. The route and body caches are asked
+     under its generation and R2 only for what they lack. Without one, this location has
+     not served the share lately, so the caches are skipped and the files are read
+     straight from R2.
+   - **Who gets it**: with a hint, any request when it says the share is public;
+     otherwise one whose `?k` or cookie hashes to the key hash in the hint's record copy,
+     of any age (one SHA-256, no I/O). Without a hint the key can't be checked, so a
+     request carrying `?k` or this share's cookie gets it on trust, up to `ACCESS_LIMITER`
+     per caller under one shared key: a first open of a link stays one round trip, while
+     junk keys sent to cold or nonexistent shares stop buying listings and file reads past
+     a few a minute. A request with nothing to offer starts nothing.
 
    What a cache said under a guessed generation is used only if the record confirms that
    generation; a file read from R2 is good whatever the generation turned out to be, since
@@ -454,7 +483,9 @@ apex domain's search reputation from spam/phishing content. **Only the landing p
 
 **`/llms.txt`** is served at the apex (`agenthost.page/llms.txt`) — a machine-readable
 description of how to publish, so any agent that lands on the domain can self-serve. (This
-is the apex/landing surface, distinct from a site's own files.)
+is the apex/landing surface, distinct from a site's own files.) Only `agenthost.page` lists
+the repo and registry installs of the skill, which publish there; another instance points
+at its own `/skill/`.
 
 **Rollback:** not instant — no history is kept (overwrite-in-place). To revert, re-publish
 the previous build.
@@ -484,16 +515,20 @@ rotating replaces the hash with a stored key.
 **Authorization — runs before §6 serve:**
 1. **Valid auth cookie** for this site → authorized, serve.
 2. Else **`?k=<key>`** present and equal to the share's key → set an auth cookie scoped to
-   the site's subdomain (`Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age` ~1y) **on the
-   page itself**. Opening a share link is the first request every reader makes, so it
+   the site's subdomain (`__Host-as_auth_{siteId}`, `Path=/; Secure; HttpOnly;
+   SameSite=Lax; Max-Age` ~1y) **on the page itself**. Opening a share link is the first request every reader makes, so it
    answers with the page rather than a redirect to it: one request and one record read
    instead of two. The key still doesn't linger: a script injected at the top of `<head>`
    (else `<body>`) drops `k` from the URL with `history.replaceState` before the page's
    own scripts run, and the response carries
    `Referrer-Policy: strict-origin-when-cross-origin`. A login never gets a `304`.
    Whatever can't clean its own URL — a static file, `?raw`, `?download`, a `HEAD`, a
-   404 — still gets the **302 to the same URL minus `?k`**. A reader who already holds
-   the cookie and follows a keyed link has the key dropped the same way.
+   404 — still gets the **302 to the same URL minus `?k`**, its path starting with a single
+   `/` so a request for `//evil.com` can't redirect off the host. A reader who already
+   holds the cookie and follows a keyed link has the key dropped the same way.
+   `ACCESS_LIMITER` (per IP, owner and share) is asked before a fresh record compares a
+   `?k`, so past the limit even the right key gets a 429. It slows online guessing; the
+   keyspace is what makes brute force infeasible.
    *(This is the "enters once, stays in" requirement.)*
 3. Else → serve our **password interstitial**: a small branded HTML page with an input;
    submitting re-tries via `?k`. Wrong key → re-prompt. *(This is the "no key in URL →
@@ -553,7 +588,9 @@ limited to 2,048 characters per block and 4,096 across a document. Larger blocks
 escaped, copyable code. Documents over 262,144 characters display escaped source in the
 shell with a bounded preview and a link to the complete raw source. R2 bodies stop being
 read once the preview limit is reached; oversized SUMMARY files fall back to filename
-navigation. These are deliberate
+navigation. The Markdown parser recurses once per blockquote or list level with no limit of
+its own, so a document nested more than about 40 levels deep, or one the parser fails on,
+shows its escaped source the same way instead of rendering. These are deliberate
 CPU/latency tradeoffs and leave uploaded files and `?raw` downloads intact.
 
 ## 6.6 Control-plane isolation
@@ -593,12 +630,24 @@ move hosted user sites off `agenthost.page`.
     worst it can do is shadow the Access cookie and force a new login.
 - **Publish API stays on `agenthost.page`** but is **token-based (Authorization header, not
   cookies)**, so cookie injection from user content can't compromise it.
-- **Hosted user sites + landing stay on `agenthost.page`.** Accepted residual risk: a
-  malicious site could set a `Domain=.agenthost.page` cookie that reaches sibling user sites.
-  This is **low-impact by design**: the §6.5 gate validates the cookie value against each
-  share's key, so a forged/fixed cookie that doesn't equal the real key simply fails
-  and falls through to the prompt — it cannot forge access to another site. We document it
-  and move on; a content sandbox domain remains an easy future hardening if needed.
+- **Hosted user sites + landing stay on `agenthost.page`.** Sibling shares are the same
+  site, which reaches private shares two ways:
+  - *The reader's real cookie rides along.* `SameSite` only stops cross-site requests, so
+    a share's page that loads `<script src>`, `<img>`, a stylesheet or a frame from a
+    private share the reader has opened gets it authorized. Every response for a
+    non-public share (files, pages, 304s, its 404, the login redirect and the prompt)
+    therefore carries `Cross-Origin-Resource-Policy: same-origin` and
+    `X-Content-Type-Options: nosniff`, and its pages `frame-ancestors 'self'`. CORP is
+    what stops the load. They are set per request after the cache, so public shares can
+    still be embedded anywhere.
+  - *Planted cookies.* A share can set a `Domain=.agenthost.page` cookie that reaches its
+    siblings. The gate checks every value against the share's key, so a forged one can't
+    grant access, and it can't hide the reader's real cookie either: the cookie is
+    `__Host-`-prefixed, which a browser refuses to set with `Domain=`, and a value sent
+    under the old `as_auth_` name (still accepted until those cookies expire) is one more
+    to try, not the only one. A share can still cookie-bomb the parent domain until
+    requests are too large to serve, which only a separate content domain would end.
+    A content sandbox domain remains an easy future hardening if needed.
 
 ---
 
@@ -675,13 +724,15 @@ Three tiers, friction-zero default, founder-gated upgrades:
   = start over at new URLs (documented plainly).
 - **Recovery email (optional, free).** `PATCH /account` attaches a recovery/abuse contact
   (unverified string in v1).
-- **Paid (founder enables via admin).** Custom username (rename, one `R2.head` collision
-  check).
+- **Paid (founder enables via admin).** Custom username (rename; the new account record
+  is created only if the name is free, so two renames cannot both win it).
   A rename keeps the token's secret but changes its prefix: the owner now sends
   `{newname}.{secret}`. The customer's URLs change anyway, so they have to be told either way;
   an alias record for the old name was rejected as permanent machinery for a rare,
-  operator-driven event. Rename copies every file through the Worker, which is slow for
-  large accounts but needs no CPU and has no duration limit.
+  operator-driven event. Rename first suspends the old name, so no publish under it
+  starts once the copy has begun; one already streaming can still land a share there. It then copies every file
+  through the Worker: no CPU and no duration limit, but a GET and a PUT per object, so on
+  Workers Free (50 subrequests) it fails past about twenty objects and is not resumable.
 
 ---
 
@@ -739,6 +790,16 @@ the rate limits are. Two things make them hold:
   strangers, and it never slows a caller that sends its token. The rate-limit binding
   counts per minute and per location, so this is a brake, not a daily budget; a billing
   notification in the Cloudflare dashboard is the backstop for the bill itself.
+- `SIGNUP_IP_LIMITER` holds each caller to 3 new accounts a minute and is checked first,
+  so a refused caller spends nothing of the shared budget. Without it two addresses could
+  drain `SIGNUP_LIMITER` and turn away every new user in that location; now it takes about
+  twenty.
+
+**What a token can cost.** One token is enough to loop the owner API, and every call is
+R2 work: a LIST for `GET /shares` or completing an upload, a record write for visibility,
+key rotation or the account. `OWNER_LIMITER` counts every owner call per account (120 a
+minute) once the token verifies, so switching addresses doesn't help; a wrong token costs
+one HEAD and isn't counted. Publishes don't go through it; prepares count against both.
 
 ### Retention sweep (cron)
 
@@ -759,7 +820,9 @@ Uploads reserved more than a day ago and never completed are deleted, with whate
 landed at their path, on every plan. A free account whose `createdAt` is older than 90 days
 and has no share left after the pass loses its `_users/{username}` record too; its owner
 token then gets a 403 and the agent starts a new account. The 90-day floor keeps a
-brand-new account mid-first-publish safe.
+brand-new account mid-first-publish safe. A taken-down share past retention loses its
+files and visit but keeps its record, so the address stays taken (§9 Abuse) and the
+account is never judged empty.
 
 **The sweep reads three flat listings, not one per account.** `_users/`, `_sites/` and
 `_visits/` each come back a thousand rows per LIST, in key order, which groups the last two
@@ -775,9 +838,11 @@ or by an account whose record is gone, is left alone and counted as `unowned` in
 platform's subrequest and cron limits). When it runs out the sweep stops between shares
 and reports `complete: false`. There is no checkpoint: what a run deleted is gone, so the
 next one pays for the listing again and carries on from there. Deletions are idempotent
-and logged with a bounded sample plus full counts. The cron handler awaits the sweep and
-rethrows a failure, so the invocation is recorded as failed where the dashboard and a
-Cloudflare notification can see it.
+and logged with a bounded sample plus full counts. A share whose delete or write fails (a
+record kept busy, an R2 error) is logged, counted in `errors` and left for the next night,
+and the run goes on: one account must not stop the sweep for every account after it. The
+cron handler awaits the sweep and rethrows a failure of the run itself, so the invocation
+is recorded as failed where the dashboard and a Cloudflare notification can see it.
 
 **Files no record points at.** A publish writes its files before its share record, so a
 first publish that fails or is cut off leaves files under `sites/` that nothing names; so
@@ -795,15 +860,22 @@ Public-by-default publishing means day-one abuse risk. Controls, **no Durable Ob
 
 - **`X-Robots-Tag: noindex`** on all shares (§6) so spam/phishing can't ride the
   domain's search reputation.
-- **Per-IP rate limits** on publishes, uploads and wrong access keys.
+- **Rate limits**: per IP on publishes, uploads, signups and wrong access keys; per
+  account on every owner call.
 - **Size/count/quota caps** (above), enforced during untar.
-- **Takedown** in the admin (§8): the share serves 410. It holds against its owner: a
+- **Takedown** in the admin (§8): the share serves 410, and its pending uploads are dropped
+  with whatever landed at their paths, so the write always shrinks the record and a record
+  filled to R2's metadata limit cannot refuse it. It holds against its owner: a
   publish keeps it (the record is updated, never replaced, §4), and the owner can't delete
   a taken-down share, because deleting the record would delete the takedown and free the
-  address for the next PUT. The sweep still removes it when its retention runs out.
+  address for the next PUT. For the same reason the sweep, once its retention runs out,
+  deletes its files but keeps the record.
 - **Suspension** in the admin: a takedown stops one address, and the same token would
   publish the next. Suspending sets `suspended` on the account and takes down every share
-  it has; the owner API then answers every call with 403 `account suspended`. Lifting it
+  it has; the owner API then answers every call with 403 `account suspended`. One call
+  takes down as many shares as `SUSPEND_MAX_OPS` (`config.ts`) allows, skipping those
+  already down, and answers `done: false` when some are left; the console calls again
+  until it is done, and reports a share it could not write instead of stopping. Lifting it
   gives the token back and leaves the shares down, each restored on its own. What it cannot
   stop is a new anonymous account, which costs one request; that is the rate limits' job.
 - **A place to report.** `ABUSE_EMAIL`, when set, is linked from the landing page, from the

@@ -2,7 +2,7 @@
 // merging) → commit generation and access metadata together.
 
 import type { Env } from "./env";
-import { LIMITS, MAX_BUFFERED_BYTES, MAX_FILE_BYTES, MAX_FILES, PUT_CONCURRENCY, WARM } from "./config";
+import { LIMITS, MB, MAX_BUFFERED_BYTES, MAX_FILE_BYTES, MAX_FILES, PUT_CONCURRENCY, WARM } from "./config";
 import {
   generateUsername,
   generateOwnerToken,
@@ -29,6 +29,7 @@ import {
   userUsage,
   listAll,
   committedFiles,
+  countShare,
   siteFileKey,
   sitePrefix,
   userKey,
@@ -107,7 +108,8 @@ export function safePath(raw: string): string | null {
   const base = p.slice(p.lastIndexOf("/") + 1);
   if (base.startsWith("._") || base === ".DS_Store") return null;
   const segs = p.split("/");
-  if (segs.some((s) => s === ".." || s === "")) return null;
+  // A "." segment would be dropped from a presigned URL, landing on another key than the one stored.
+  if (segs.some((s) => s === ".." || s === "." || s === "")) return null;
   if (p.includes("\0")) return null;
   return p;
 }
@@ -261,8 +263,10 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
   } else {
     // Anonymous → always a brand-new account (owned shares require the token).
     // Each one comes with a full free quota, so the per-IP limit above bounds
-    // nothing for someone with many addresses. This one is shared by everyone.
-    if (!(await env.SIGNUP_LIMITER.limit({ key: "anonymous" })).success) {
+    // nothing for someone with many addresses. This one is shared by everyone, so
+    // a caller is held to its own small share of it first.
+    if (!(await env.SIGNUP_IP_LIMITER.limit({ key: clientIp(req) })).success ||
+        !(await env.SIGNUP_LIMITER.limit({ key: "anonymous" })).success) {
       return json({ error: "too many new accounts right now — retry shortly, or send the ownerToken you already have" }, 429);
     }
     do {
@@ -324,17 +328,28 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
     return userStored;
   };
 
-  // A publish that fails has already written files. Under a share record they
-  // belong to a share and the next publish reconciles them. Without one nothing
-  // points at them and no quota counts them, so they go now, and so does the
-  // account minted for them. (A request cut off before it gets here leaves
+  // A publish that fails has already written files, which no quota counts. Under
+  // a share record, the new ones go and the record is recounted for the ones it
+  // overwrote. Without one nothing points at them, so they go now, and so does
+  // the account minted for them. (A request cut off before it gets here leaves
   // both to the sweep.)
+  const recount = async (current: SiteMeta | null) => current && { ...current, ...(await countShare(env.SITES, username, siteId, current)) };
   const discardWritten = async () => {
-    if (existingMeta || (!writtenKeys.size && !userStored)) return;
+    if (!writtenKeys.size && !userStored) return;
     try {
       await gate.settle();
-      // Unless the share came to exist meanwhile: then the files are its own.
-      if (await getMeta(env.SITES, username, siteId)) return;
+      if (existingMeta) {
+        const added = [...writtenKeys].filter(k => !existing.has(k));
+        if (added.length) await deleteKeys(env.SITES, added);
+        await updateMeta(env.SITES, username, siteId, recount);
+        return;
+      }
+      // Unless the share came to exist meanwhile: then the files are its own,
+      // and its record is recounted so they are not stored uncounted.
+      if (await getMeta(env.SITES, username, siteId)) {
+        await updateMeta(env.SITES, username, siteId, recount);
+        return;
+      }
       if (writtenKeys.size) await deleteKeys(env.SITES, [...writtenKeys]);
       if (userStored) {
         await userStored.catch(() => {});
@@ -402,8 +417,10 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
     } else {
       // Bare tars are accepted too — only gzipped bodies go through the inflater.
       const stream = mode.gzipped ? gunzipStream(body) : body;
-      // A header declaring more than the account has left fails before its bytes are read.
-      for await (const entry of parseTar(stream, { maxEntrySize: Math.min(MAX_FILE_BYTES, totalBudget) })) {
+      // A header declaring more than the account has left fails before its bytes are read,
+      // and so does an archive whose headers, padding and skipped entries pass it by much.
+      const caps = { maxEntrySize: Math.min(MAX_FILE_BYTES, totalBudget), maxTotalBytes: totalBudget + 64 * MB };
+      for await (const entry of parseTar(stream, caps)) {
         if (entry.type === "symlink" || entry.type === "hardlink") {
           perr = fail(400, `links are not allowed (${entry.path})`);
           break;
@@ -466,14 +483,16 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
   // read. Mint an access key only on a share's first publish; redeploys keep
   // the key and visibility so share links keep working.
   const now = Date.now();
-  const meta = (await updateMeta(env.SITES, username, siteId, (current): SiteMeta => ({
+  // Totals come from the listing taken before the stream. When the record moved
+  // since (an upload completed, another publish committed), they are counted
+  // again from R2, or the files that landed meanwhile would go uncounted.
+  const meta = (await updateMeta(env.SITES, username, siteId, async (current): Promise<SiteMeta> => ({
     ...current,
     ...(current?.accessKey || current?.keyHash ? {} : { accessKey: generateAccessKey() }),
     generation: (current?.generation ?? 0) + 1,
     createdAt: current?.createdAt ?? now,
     lastDeployAt: now,
-    bytes: totalBytes,
-    fileCount,
+    ...(current && current !== existingMeta ? await countShare(env.SITES, username, siteId, current) : { bytes: totalBytes, fileCount }),
     public: current?.public ?? false,
   }), seen))!;
 

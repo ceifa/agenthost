@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { getMeta, getUser, putUser, listUsersPage, readMeta, updateMeta, userUsage, mapBounded, RecordBusyError, NO_RECORD } from "../src/storage";
+import { getMeta, getUser, putUser, listUsersPage, readMeta, updateMeta, updateUser, userUsage, mapBounded, RecordBusyError, NO_RECORD } from "../src/storage";
 import { handleAdmin } from "../src/admin";
 import { runRetentionSweep } from "../src/sweep";
 import { testBucket } from "./test-bucket";
@@ -151,12 +151,48 @@ describe("share record updates", () => {
   });
 });
 
+describe("account record updates", () => {
+  it("re-applies a change to the account another writer committed in between", async () => {
+    const f = testBucket();
+    f.json("_users/u", user);
+    let raced = false;
+    const result = await updateUser(f.bucket, "u", current => {
+      if (!raced) {
+        raced = true;
+        f.json("_users/u", { ...user, suspended: true });
+        f.records.get("_users/u")!.body = "admin";
+      }
+      return current && { ...current, email: "me@x.com" };
+    });
+    expect(result).toEqual({ ...user, suspended: true, email: "me@x.com" });
+    expect(await getUser(f.bucket, "u")).toEqual(result);
+  });
+
+  it("creates an account only where there is none", async () => {
+    const f = testBucket();
+    expect(await updateUser(f.bucket, "u", current => current ? null : user)).toEqual(user);
+    expect(await updateUser(f.bucket, "u", current => current ? null : { ...user, tokenHash: "other" })).toBeNull();
+    expect((await getUser(f.bucket, "u"))!.tokenHash).toBe("hash");
+  });
+
+  it("gives up with RecordBusyError when the account changes under every attempt", async () => {
+    const f = testBucket();
+    f.json("_users/u", user);
+    let n = 0;
+    await expect(updateUser(f.bucket, "u", current => {
+      f.records.get("_users/u")!.body = `v${n++}`;
+      return current && { ...current, plan: "paid" };
+    })).rejects.toBeInstanceOf(RecordBusyError);
+    expect(n).toBe(6);
+  });
+});
+
 describe("admin and retention", () => {
   it("returns paginated admin inventory without metadata GET fanout", async () => {
     const f = testBucket(1);
     f.json("_users/a", user);
     f.json("_users/b", user);
-    const request = (query = "") => handleAdmin(new Request("https://admin.example.com/admin/api/users" + query), f.env);
+    const request = (query = "") => handleAdmin(new Request("http://localhost/admin/api/users" + query), f.env);
     const first = await (await request()).json<{ users: { username: string }[]; cursor: string }>();
     expect(first.users.map(u => u.username)).toEqual(["a"]);
     const second = await (await request("?cursor=" + encodeURIComponent(first.cursor))).json<{ users: { username: string }[]; cursor: null }>();
@@ -171,7 +207,7 @@ describe("admin and retention", () => {
     f.json("_sites/alice/docs", meta);
     f.records.set("sites/alice/docs/index.html", { body: "<body>Home</body>" });
     f.records.set("_visits/alice/docs", { body: "" });
-    const res = await handleAdmin(new Request("https://admin.example.com/admin/api/rename", { method: "POST", body: JSON.stringify({ from: "alice", to: "bob" }), headers: { "content-type": "application/json" } }), f.env);
+    const res = await handleAdmin(new Request("http://localhost/admin/api/rename", { method: "POST", body: JSON.stringify({ from: "alice", to: "bob" }), headers: { "content-type": "application/json" } }), f.env);
     expect(res.status).toBe(200);
     expect(await getMeta(f.bucket, "bob", "docs")).toEqual(meta);
     expect(await getUser(f.bucket, "bob")).toEqual(user);

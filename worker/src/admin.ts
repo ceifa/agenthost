@@ -5,22 +5,25 @@
 
 import { Hono } from "hono";
 import type { Env } from "./env";
-import { verifyAdmin, type AppContext } from "./auth";
+import { isLocalDev, verifyAdmin, type AppContext } from "./auth";
 import {
   listAll,
   listUsersPage,
   listSitesPage,
   deleteKeys,
   getUser,
-  putUser,
   updateMeta,
-  siteRecords,
+  updateUser,
+  paginate,
+  siteFileKey,
   userSitesPrefix,
   userKey,
   mapBounded,
   owners,
+  type SiteMeta,
 } from "./storage";
 import { isValidUsername } from "./ids";
+import { SUSPEND_MAX_OPS } from "./config";
 
 const api = new Hono<{ Bindings: Env }>();
 
@@ -33,7 +36,7 @@ const api = new Hono<{ Bindings: Env }>();
 // its Origin, and a JSON content type that no form can send and that makes any
 // other origin's fetch preflight, which Access refuses.
 export function isOwnWrite(req: Request, env: Env): boolean {
-  if (env.DEV_MODE === "1") return true; // the dev SPA runs on another port
+  if (isLocalDev(req, env)) return true; // the dev SPA runs on another port
   const json = (req.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase() === "application/json";
   return json && req.headers.get("origin") === `https://admin.${env.APEX_HOST.toLowerCase()}`;
 }
@@ -91,10 +94,9 @@ api.post("/plan", async (c) => {
   const body = await readFields(c, "username", "plan");
   if (!body) return c.json({ error: "username and plan required" }, 400);
   const { username, plan } = body;
-  const user = await getUser(c.env.SITES, username);
-  if (!user) return c.json({ error: "unknown username" }, 404);
   if (plan !== "free" && plan !== "paid") return c.json({ error: "bad plan" }, 400);
-  await putUser(c.env.SITES, username, { ...user, plan });
+  const user = await updateUser(c.env.SITES, username, current => current && { ...current, plan });
+  if (!user) return c.json({ error: "unknown username" }, 404);
   return c.json({ ok: true, username, plan });
 });
 
@@ -103,11 +105,13 @@ api.post("/rename", async (c) => {
   if (!body) return c.json({ error: "from and to required" }, 400);
   const { from, to } = body;
   if (!isValidUsername(to)) return c.json({ error: "invalid target username" }, 400);
-  if (await c.env.SITES.head(userKey(to))) return c.json({ error: "username taken" }, 409);
   const user = await getUser(c.env.SITES, from);
   if (!user) return c.json({ error: "unknown username" }, 404);
+  if (!await updateUser(c.env.SITES, to, current => current ? null : user)) return c.json({ error: "username taken" }, 409);
+  // The old name stops publishing before the copy lists it, so nothing lands
+  // under it after its files have moved.
+  await updateUser(c.env.SITES, from, current => current && { ...current, suspended: true });
 
-  await putUser(c.env.SITES, to, user);
   const objs = await listAll(c.env.SITES, userSitesPrefix(from));
   const flat = [...await listAll(c.env.SITES, `_sites/${from}/`), ...await listAll(c.env.SITES, `_visits/${from}/`)];
   // Copy in bounded batches — sequential round trips would crawl on big accounts.
@@ -123,37 +127,78 @@ api.post("/rename", async (c) => {
   return c.json({ ok: true, from, to });
 });
 
+// A takedown also drops the share's pending uploads and whatever landed at
+// their paths, so it always shrinks the record and a full one cannot refuse it.
+async function setTombstone(b: R2Bucket, username: string, siteId: string, tombstone: boolean): Promise<SiteMeta | null> {
+  let dropped: string[] = [];
+  const meta = await updateMeta(b, username, siteId, current => {
+    if (!current) return null;
+    if (!tombstone) return { ...current, tombstone };
+    const { pending, ...rest } = current;
+    dropped = Object.keys(pending ?? {});
+    return { ...rest, tombstone };
+  });
+  if (meta && dropped.length) await deleteKeys(b, dropped.map(path => siteFileKey(username, siteId, path)));
+  return meta;
+}
+
 api.post("/takedown", async (c) => {
   const body = await readFields(c, "username", "siteId");
   if (!body) return c.json({ error: "username and siteId required" }, 400);
   const { username, siteId, tombstone = true } = body;
   if (typeof tombstone !== "boolean") return c.json({ error: "tombstone must be a boolean" }, 400);
-  const meta = await updateMeta(c.env.SITES, username, siteId, current => current && { ...current, tombstone });
+  const meta = await setTombstone(c.env.SITES, username, siteId, tombstone);
   if (!meta) return c.json({ error: "site not found" }, 404);
   return c.json({ ok: true, username, siteId, tombstone });
 });
+
+// R2 operations one share's takedown may spend: a read, a write, the edge copy
+// and the delete of its pending uploads.
+const TAKEDOWN_OPS = 4;
 
 // Suspending an account refuses its owner token everywhere and takes down every
 // share it has. A takedown alone stops one address; the same token would publish
 // the next. Lifting a suspension gives the token back and leaves the shares down:
 // each is restored on its own, so one mistaken click doesn't republish them all.
+// One call takes down as many shares as SUSPEND_MAX_OPS allows and answers
+// `done: false` when some are left; the next call skips those already down.
 api.post("/suspend", async (c) => {
   const body = await readFields(c, "username");
   if (!body) return c.json({ error: "username required" }, 400);
   const { username, suspended = true } = body;
   if (typeof suspended !== "boolean") return c.json({ error: "suspended must be a boolean" }, 400);
-  const user = await getUser(c.env.SITES, username);
-  if (!user) return c.json({ error: "unknown username" }, 404);
-  const { suspended: _, ...rest } = user;
   // The token first, so nothing new is published while the shares go down.
-  await putUser(c.env.SITES, username, suspended ? { ...rest, suspended: true } : rest);
+  const user = await updateUser(c.env.SITES, username, current => {
+    if (!current) return null;
+    const { suspended: _, ...rest } = current;
+    return suspended ? { ...rest, suspended: true } : rest;
+  });
+  if (!user) return c.json({ error: "unknown username" }, 404);
+  let ops = 2;
   let takenDown = 0;
+  let done = true;
+  const failed: string[] = [];
   if (suspended) {
-    for await (const { siteId } of siteRecords(c.env.SITES, username)) {
-      if (await updateMeta(c.env.SITES, username, siteId, current => current && { ...current, tombstone: true })) takenDown++;
+    const shares = paginate(cursor => {
+      ops++;
+      return listSitesPage(c.env.SITES, username, cursor);
+    });
+    for await (const { siteId, meta } of shares) {
+      if (meta.tombstone) continue;
+      if (ops + TAKEDOWN_OPS > SUSPEND_MAX_OPS) {
+        done = false;
+        break;
+      }
+      ops += TAKEDOWN_OPS;
+      try {
+        if (await setTombstone(c.env.SITES, username, siteId, true)) takenDown++;
+      } catch (error) {
+        console.error(error);
+        failed.push(siteId);
+      }
     }
   }
-  return c.json({ ok: true, username, suspended, takenDown });
+  return c.json({ ok: true, username, suspended, takenDown, failed, done });
 });
 
 const app = new Hono<{ Bindings: Env }>();
