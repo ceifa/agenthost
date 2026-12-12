@@ -126,8 +126,11 @@ The share record is the per-share bookkeeping the **retention sweep** and **per-
 read (§9). User usage is *derived* by summing each share's `bytes` plus its `pending` upload
 reservations — there is no mutable
 usage counter (we have no Durable Object for atomic increments, so summing the source of
-truth avoids a race; a small over-shoot from concurrent deploys is acceptable and
-self-corrects next publish).
+truth avoids a race). The price: publishes and upload reservations to *different* shares
+of one account each check against a snapshot of the others, so N of them at once can store
+up to N times what is left of the quota, and nothing takes it back. Accepted: the per-caller
+rate limits bound N, R2 storage is cheap, and an account-wide counter would put a
+contended conditional write on every publish.
 
 **Overwrite-in-place, with a deploy generation for cache invalidation.** Files are written
 to a stable key and overwritten on redeploy (only the current copy is stored — no version
