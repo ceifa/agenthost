@@ -2,7 +2,7 @@
 // merging) → commit generation and access metadata together.
 
 import type { Env } from "./env";
-import { LIMITS, MAX_BUFFERED_BYTES, MAX_FILE_BYTES, MAX_FILES, PUT_CONCURRENCY } from "./config";
+import { LIMITS, MAX_BUFFERED_BYTES, MAX_FILE_BYTES, MAX_FILES, PUT_CONCURRENCY, WARM } from "./config";
 import {
   generateUsername,
   generateOwnerToken,
@@ -15,7 +15,7 @@ import {
   clientIp,
 } from "./ids";
 import { verifyOwner } from "./auth";
-import { writeHint } from "./generation";
+import { warmShare } from "./serve";
 import { parseTar, TarLimitError, type TarEntry } from "./tar";
 import { gunzipStream } from "./gunzip";
 import { peek, isGzip, isTar, isZip, sniffDocKind } from "./sniff";
@@ -231,7 +231,8 @@ interface PublishError {
 const fail = (status: number, message: string): PublishError => ({ status, message });
 
 // `file` set: write the body as that one file, keeping the rest of the share.
-export async function handlePublish(req: Request, env: Env, rawId: string, file?: string): Promise<Response> {
+// With ctx, the share is opened in the background once committed (warmShare).
+export async function handlePublish(req: Request, env: Env, rawId: string, file?: string, ctx?: ExecutionContext): Promise<Response> {
   if (!req.body) return json({ error: "empty body — pipe a tar or a single file" }, 400);
 
   // Per-IP throttle before any account minting or R2 work — this is the main
@@ -289,6 +290,7 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
 
   const gate = new PutGate(PUT_CONCURRENCY);
   const writtenKeys = new Set<string>();
+  const warmKeys = new Set<string>();
   let totalBytes = 0;
   let fileCount = 0;
   if (merge) for (const size of existing.values()) { totalBytes += size; fileCount++; }
@@ -304,6 +306,7 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
     totalBytes = bytes;
     fileCount = files;
     writtenKeys.add(key);
+    if (size <= WARM.maxBytes) warmKeys.add(key);
     return null;
   };
 
@@ -474,8 +477,11 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
     public: current?.public ?? false,
   }), seen))!;
 
-  // A reader near this publisher starts their next request from this generation.
-  await writeHint(username, siteId, meta);
+  if (ctx) {
+    const prefix = sitePrefix(username, siteId);
+    const paths = [...warmKeys].slice(0, WARM.files).map(key => key.slice(prefix.length));
+    ctx.waitUntil(warmShare(env, ctx, username, siteId, meta, paths));
+  }
 
   return json({
     url: metaUrl(siteHost(username, siteId, env.APEX_HOST), meta),

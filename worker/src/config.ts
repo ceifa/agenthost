@@ -63,6 +63,17 @@ export const RENDER_LIMITS = {
   highlightTotalChars: 4096,
 };
 
+// How long an edge location serves from the share record it last read or wrote
+// instead of reading R2 again. It is also how long a key rotation, a switch to
+// private, a takedown, a delete or a publish can take to reach a reader at
+// another location; where the change was made, it shows at once.
+export const RECORD_TTL_MS = 30_000;
+
+// After a publish, the Worker opens the share's home and up to `files` of the
+// files it wrote, each at most `maxBytes`, from where it was published, so the
+// first reader nearby finds them in the edge cache.
+export const WARM = { files: 24, maxBytes: MB };
+
 // Live reload. One visible tab per origin polls /_gen and shares the site's version
 // changes. Each poll is a Worker invocation, so the client polls rarely and only
 // while visible; the Worker answers from a short edge micro-cache so R2 sees one

@@ -92,7 +92,8 @@ export interface KeyLogin {
 export async function checkAccessKey(
   req: Request,
   env: Env,
-  gate: { accessKey?: string; keyHash?: string; label: string; cookieName: string; limiterKey: string },
+  // throttle: false when a fresh record will be asked before this refusal is final.
+  gate: { accessKey?: string; keyHash?: string; label: string; cookieName: string; limiterKey: string; throttle?: boolean },
 ): Promise<string | KeyLogin | Response> {
   const matches = async (key: string) => gate.accessKey !== undefined
     ? timingSafeEqual(key, gate.accessKey)
@@ -118,7 +119,7 @@ export async function checkAccessKey(
   }
   // Wrong key: throttle guessing before re-prompting. (The keyspace already
   // makes brute force infeasible; this also caps the invocation cost.)
-  const limited = !!k && !(await env.ACCESS_LIMITER.limit({ key: `${clientIp(req)}:${gate.limiterKey}` })).success;
+  const limited = !!k && gate.throttle !== false && !(await env.ACCESS_LIMITER.limit({ key: `${clientIp(req)}:${gate.limiterKey}` })).success;
   return new Response(interstitialHtml({ siteId: gate.label, apexHost: env.APEX_HOST, wrong: !!k, abuse: abuseMailto(env, url.host) }), {
     status: limited ? 429 : 401,
     headers: { ...noindex, "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },

@@ -6,7 +6,6 @@ import { Hono } from "hono";
 import type { Env } from "./env";
 import { handlePublish, routeFilePath, safePath } from "./publish";
 import { ownedShare, readJson, requireOwner, type AppContext } from "./auth";
-import { writeHint } from "./generation";
 import { deleteSite, listSitesPage, putUser, siteFileKey, updateMeta, RecordBusyError, type SiteMeta } from "./storage";
 import { generateAccessKey, metaUrl, siteHost } from "./ids";
 import { llmsTxt } from "./llms";
@@ -30,8 +29,18 @@ const app = new Hono<{ Bindings: Env }>();
 // A file is always named by the URL path, never by a query or body field.
 // Body through the Worker: a tar or document replacing the tree (or merged into
 // it), or one file at its path.
-app.put("/shares/:id", (c) => handlePublish(c.req.raw, c.env, c.req.param("id")));
-app.put("/shares/:id/files/*", (c) => handlePublish(c.req.raw, c.env, c.req.param("id"), routeFilePath(c.req.url, 3) ?? ""));
+// The app also runs without one (the tests drive it directly): then a publish
+// warms nothing.
+function backgroundCtx(c: AppContext): ExecutionContext | undefined {
+  try {
+    return c.executionCtx as ExecutionContext;
+  } catch {
+    return undefined;
+  }
+}
+
+app.put("/shares/:id", (c) => handlePublish(c.req.raw, c.env, c.req.param("id"), undefined, backgroundCtx(c)));
+app.put("/shares/:id/files/*", (c) => handlePublish(c.req.raw, c.env, c.req.param("id"), routeFilePath(c.req.url, 3) ?? "", backgroundCtx(c)));
 
 // Straight to R2: one file per upload, always merged into the tree.
 app.post("/shares/:id/uploads/prepare/*", createUpload);
@@ -104,7 +113,6 @@ app.delete("/shares/:id/files/*", async (c) => {
     fileCount: Math.max(0, current.fileCount - 1),
   });
   if (!next) return c.json({ error: "share not found" }, 404);
-  await writeHint(owner.username, id, next);
   return c.json(describe(c, owner.username, id, next));
 });
 
