@@ -158,6 +158,18 @@ describe("parseTar", () => {
     await expect(run()).rejects.toThrow(new TarLimitError("metadata entry PaxHeader declares 65537 bytes; max is 65536"));
   });
 
+  // Regression: parseInt took a sign, and a negative size drove the running total
+  // below zero, so the total cap never fired again.
+  it("reads a signed size as no size, keeping the total cap", async () => {
+    const signed = header("neg", 0, "5");
+    signed.set(enc.encode("-7777777000"), 124); // a multiple of 512, so no padding realigns it
+    const archive = new Uint8Array([...signed, ...tar([{ name: "dir/", body: random(4096), flag: "5" }])]);
+    const run = async () => {
+      for await (const _ of parseTar(chunked(archive, 512), { maxTotalBytes: 2048 })) void _;
+    };
+    await expect(run()).rejects.toThrow(TarLimitError);
+  });
+
   // Regression: entries nobody reads were skipped without being counted, so a
   // gzip of them could inflate without end.
   it("counts skipped entries, headers and padding against the total cap", async () => {

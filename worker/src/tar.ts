@@ -140,8 +140,8 @@ function readOctal(b: Uint8Array, off: number, len: number): number {
   }
   const s = readString(b, off, len).trim();
   if (!s) return 0;
-  const v = parseInt(s, 8);
-  return Number.isFinite(v) ? v : 0;
+  // Digits only: parseInt would take a sign, and a negative size undoes the caps.
+  return /^[0-7]+$/.test(s) ? parseInt(s, 8) : 0;
 }
 
 /** Parse PAX extended-header records ("<len> key=value\n"). */

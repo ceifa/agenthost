@@ -241,6 +241,15 @@ Same heading twice.
     expect(html).not.toContain('<h1 id="meta">');
   });
 
+  // Regression: a lazy title capture before trailing blanks backtracked over a
+  // long run of spaces, quadratic in the line.
+  it("reads a front-matter title padded with a long run of spaces in linear time", () => {
+    const started = performance.now();
+    const html = renderDoc("docs", "a.md", `---\ntitle: a${" ".repeat(100_000)}b  \n---\nBody\n`, index(["a.md"]));
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(html).toMatch(/<title>a {100000}b · docs<\/title>/);
+  });
+
   it("leaves a leading thematic break alone when it isn't front matter", () => {
     const html = renderDoc("docs", "a.md", "---\n\nIntro\n\n---\n\nMore\n", index(["a.md"]));
     expect(html.match(/<hr>/g)).toHaveLength(2);

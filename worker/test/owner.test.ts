@@ -92,6 +92,25 @@ describe("/shares", () => {
     expect(meta.accessKey).toBeTruthy();
   });
 
+  // Regression: each delete subtracted the size it had seen, so two at once
+  // counted one file twice and the share undercounted its storage.
+  it("counts a file once when two deletes of it race", async () => {
+    const f = await fixture();
+    // Both requests find the file before either deletes it.
+    let release!: () => void;
+    const bothFound = new Promise<void>(resolve => (release = resolve));
+    const original = f.del.getMockImplementation()!;
+    f.del.mockImplementation(async key => {
+      await bothFound;
+      return original(key);
+    });
+    const deletes = [f.call("DELETE", "/shares/docs/files/a%20b.css"), f.call("DELETE", "/shares/docs/files/a%20b.css")];
+    await vi.waitFor(() => expect(f.del).toHaveBeenCalledTimes(2));
+    release();
+    await Promise.all(deletes);
+    expect(await getMeta(f.bucket, "alice", "docs")).toMatchObject({ bytes: 2, fileCount: 1 });
+  });
+
   it("deletes one file as a new generation, then the whole share", async () => {
     const f = await fixture();
     expect(await (await f.call("DELETE", "/shares/docs/files/a%20b.css")).json()).toMatchObject({ bytes: 2, fileCount: 1 });

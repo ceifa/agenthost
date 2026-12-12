@@ -27,7 +27,8 @@ export function splitFrontMatter(source: string): { title: string | null; body: 
   const m = FRONT_MATTER.exec(source);
   const yaml = m?.[1] ?? "";
   if (!m || !/^\s*[\w-]+[ \t]*:/.test(yaml)) return { title: null, body: source };
-  const raw = /^title[ \t]*:[ \t]*(.+?)[ \t]*$/m.exec(yaml)?.[1];
+  // Trimmed outside the regex: a lazy capture before trailing blanks backtracks quadratically.
+  const raw = /^title[ \t]*:(.*)$/m.exec(yaml)?.[1]?.trim();
   const title = raw?.replace(/^(["'])(.*)\1$/, "$2").trim() || null;
   return { title, body: source.slice(m[0].length) };
 }
