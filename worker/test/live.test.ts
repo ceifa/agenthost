@@ -12,8 +12,8 @@ function browser(coordinate = true) {
   const fetch = vi.fn(async () => new Response(version, { headers: { etag: `"${version}"` } }));
   const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
   const tab = (deployedAt = 0, pageVersion = "g1-r4") => {
-    const listeners = new Map<string, (() => void)[]>();
-    const on = (event: string, fn: () => void) => listeners.set(event, [...(listeners.get(event) ?? []), fn]);
+    const listeners = new Map<string, ((event?: unknown) => void)[]>();
+    const on = (event: string, fn: (event?: unknown) => void) => listeners.set(event, [...(listeners.get(event) ?? []), fn]);
     const document = { currentScript: { dataset: { version: pageVersion, cfg: JSON.stringify(LIVE), deployedAt: String(deployedAt) } }, visibilityState: "visible", activeElement: null as { tagName: string } | null, querySelector: () => null, addEventListener: on };
     const reload = vi.fn();
     const globals = {
@@ -40,7 +40,7 @@ function browser(coordinate = true) {
     };
     // Run the shipped browser bundle against separate tab globals.
     new Function(...Object.keys(globals), LIVE_JS)(...Object.values(globals));
-    return { document, reload, event: (event: string) => { for (const fn of listeners.get(event) ?? []) fn(); } };
+    return { document, reload, event: (event: string, payload?: unknown) => { for (const fn of listeners.get(event) ?? []) fn(payload); } };
   };
   const advance = async (ms: number) => {
     const end = now + ms;
@@ -113,5 +113,25 @@ describe("live polling coordination", () => {
     busy.document.activeElement = null;
     await b.advance(5_000);
     expect(busy.reload).toHaveBeenCalled();
+  });
+
+  it("checks /_gen on bfcache restore instead of blindly reloading unchanged pages", async () => {
+    const b = browser();
+    const tab = b.tab();
+    tab.event("pagehide");
+    await b.flush();
+    tab.event("pageshow", { persisted: true });
+    await b.flush();
+    expect(b.fetch).toHaveBeenCalledOnce();
+    expect(tab.reload).not.toHaveBeenCalled();
+
+    // If a new version landed while the page was in bfcache, it reloads after the probe.
+    b.change("g2-r4");
+    tab.event("pagehide");
+    await b.flush();
+    tab.event("pageshow", { persisted: true });
+    await b.flush();
+    expect(b.fetch).toHaveBeenCalledTimes(2);
+    expect(tab.reload).toHaveBeenCalledOnce();
   });
 });

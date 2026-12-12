@@ -63,9 +63,11 @@ api.get("/users", async (c) => {
 api.get("/sites", async (c) => {
   const username = c.req.query("username");
   if (!username) return c.json({ error: "username required" }, 400);
-  const user = await getUser(c.env.SITES, username);
+  const [user, page] = await Promise.all([
+    getUser(c.env.SITES, username),
+    listSitesPage(c.env.SITES, username, c.req.query("cursor")),
+  ]);
   if (!user) return c.json({ error: "user not found" }, 404);
-  const page = await listSitesPage(c.env.SITES, username, c.req.query("cursor"));
   const sites = page.items.map(({ siteId, meta: m }) => ({
     siteId,
     bytes: m.bytes,
@@ -161,13 +163,24 @@ app.route("/admin/api", api);
 app.all("*", async (c) => {
   if (!(await verifyAdmin(c.req.raw, c.env))) return c.text("forbidden", 403);
   if (c.req.path.startsWith("/admin/api")) return c.notFound(); // unmatched API route, not an asset
+  const headers = new Headers();
+  for (const name of ["if-none-match", "if-modified-since"]) {
+    const value = c.req.raw.headers.get(name);
+    if (value !== null) headers.set(name, value);
+  }
   const fetchAsset = (pathname: string) => {
     const u = new URL(c.req.url);
     u.pathname = pathname;
-    return c.env.ASSETS.fetch(new Request(u.toString(), { method: "GET" }));
+    return c.env.ASSETS.fetch(new Request(u.toString(), { method: "GET", headers }));
   };
   const res = await fetchAsset(c.req.path === "/" ? "/admin/index.html" : `/admin${c.req.path}`);
-  return res.status === 404 ? fetchAsset("/admin/index.html") : res; // SPA fallback
+  if (res.status === 404) return fetchAsset("/admin/index.html"); // SPA fallback
+  if (res.status === 200 && c.req.path.startsWith("/assets/")) {
+    const cached = new Response(res.body, res);
+    cached.headers.set("cache-control", "private, max-age=31536000, immutable");
+    return cached;
+  }
+  return res;
 });
 
 // A share must not be able to frame the console and have the operator click

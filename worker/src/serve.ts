@@ -193,6 +193,24 @@ async function resolveTarget(env: Env, ctx: ExecutionContext, req: Request, user
   // `/guide` is a file or a directory's index. A name with an extension is
   // nearly always the file, so only an extensionless one asks for both at once.
   if (rest.slice(rest.lastIndexOf("/") + 1).includes(".")) {
+    if (req.method === "GET" && !asFile && /\.md$/i.test(rest)) {
+      // A rendered Markdown page needs the navigation index too; start it
+      // alongside the file probe (and record read) instead of after both.
+      const indexGen: Gen = { ...gen, cached: false };
+      const index = ahead(loadDocIndexCached(env, ctx, username, siteId, indexGen));
+      const target = await probe(rest);
+      if (target) {
+        try {
+          const docIndex = await index;
+          if (indexGen.cached) gen.cached = true;
+          return { ...target, docIndex };
+        } catch (error) {
+          if (target.object && "body" in target.object) ctx.waitUntil(target.object.body.cancel().catch(() => {}));
+          throw error;
+        }
+      }
+      return probe(rest + "/index.html");
+    }
     return await probe(rest) ?? probe(rest + "/index.html");
   }
   const dir = ahead(probe(rest + "/index.html"));
@@ -512,11 +530,15 @@ export async function handleSite(
 
   if (target.kind === "md" && !asFile) {
     return serveHtmlCached(async () => {
+      const indexPromise = target.docIndex
+        ? Promise.resolve(target.docIndex)
+        : loadDocIndexCached(env, ctx, username, siteId, knownGen(gen));
+      ctx.waitUntil(indexPromise.catch(() => {}));
       const obj = target.object ?? await env.SITES.get(target.key);
       if (!obj || !("body" in obj)) return null;
       const [source, index] = await Promise.all([
         readMarkdownSource(obj as R2ObjectBody),
-        target.docIndex ?? loadDocIndexCached(env, ctx, username, siteId, knownGen(gen)),
+        indexPromise,
       ]);
       return renderDoc(siteId, target.relPath, source, index);
     });

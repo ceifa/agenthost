@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { handleAdmin } from "../src/admin";
 import { testBucket } from "./test-bucket";
 
@@ -47,5 +47,47 @@ describe("account list", () => {
     const first = await flags();
     const second = await flags(first.cursor!);
     expect(Object.fromEntries([...first.users, ...second.users].map((u) => [u.username, u.hasShares]))).toEqual({ alice: true, bob: false, carol: true, dan: true });
+  });
+});
+
+describe("admin page loading", () => {
+  it("overlaps user lookup and site listing on GET /admin/api/sites", async () => {
+    const f = fixture();
+    f.json("_sites/alice/docs", { generation: 1, bytes: 10, fileCount: 1, createdAt: 1, lastDeployAt: 1, public: false });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => (release = resolve));
+    const originalHead = f.head.getMockImplementation()!;
+    f.head.mockImplementation(async (key: string) => {
+      if (key === "_users/alice") await gate;
+      return originalHead(key);
+    });
+    const req = handleAdmin(new Request("https://admin.example.com/admin/api/sites?username=alice"), f.env);
+    try {
+      await vi.waitFor(() => expect(f.list).toHaveBeenCalledOnce());
+    } finally {
+      release();
+    }
+    const res = await req;
+    expect(res.status).toBe(200);
+    expect((await res.json<{ sites: { siteId: string }[] }>()).sites.map(s => s.siteId)).toEqual(["docs"]);
+  });
+
+  it("caches hashed admin assets immutably and forwards validators", async () => {
+    const f = fixture();
+    const fetch = vi.fn(async (req: Request) => {
+      const path = new URL(req.url).pathname;
+      if (req.headers.get("if-none-match") === '"v1"') return new Response(null, { status: 304 });
+      if (path === "/admin/assets/index-abc.js") return new Response("console.log(1)", { headers: { "content-type": "text/javascript" } });
+      if (path === "/admin/index.html") return new Response("<html></html>", { headers: { "content-type": "text/html", etag: '"v1"' } });
+      return new Response("not found", { status: 404 });
+    });
+    const env = { ...f.env, ASSETS: { fetch } as unknown as Fetcher };
+
+    const asset = await handleAdmin(new Request("https://admin.example.com/assets/index-abc.js"), env);
+    expect(asset.status).toBe(200);
+    expect(asset.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
+
+    const revalidated = await handleAdmin(new Request("https://admin.example.com/", { headers: { "if-none-match": '"v1"' } }), env);
+    expect(revalidated.status).toBe(304);
   });
 });

@@ -99,8 +99,8 @@ describe("publish round trips", () => {
     expect((await f.request("# One", { "content-length": "5" })).status).toBe(200);
     vi.clearAllMocks();
     expect((await f.request("# Two", { "content-length": "5" })).status).toBe(200);
-    expect(f.head).not.toHaveBeenCalled();
-    expect(f.get.mock.calls.map(([key]) => key).sort()).toEqual(["_sites/alice/docs", "_users/alice"]);
+    expect(f.get).not.toHaveBeenCalled();
+    expect(f.head.mock.calls.map(([key]) => key).sort()).toEqual(["_sites/alice/docs", "_users/alice"]);
     expect((await getMeta(f.bucket, "alice", "docs"))!.generation).toBe(2);
   });
 
@@ -277,7 +277,7 @@ describe("changes committed while a publish is in flight", () => {
     });
     const publishing = f.request(body, { "content-length": "6" });
     // The publish has read the record and is now waiting on its body.
-    await vi.waitFor(() => expect(f.get).toHaveBeenCalledWith("_sites/alice/docs"));
+    await vi.waitFor(() => expect(f.head).toHaveBeenCalledWith("_sites/alice/docs"));
     const owner = (method: string, path: string, json?: unknown) => apexApp.fetch(new Request(`https://example.com${path}`, {
       method, headers: { authorization: "Bearer alice.owner" }, body: json === undefined ? undefined : JSON.stringify(json),
     }), f.env);
@@ -364,11 +364,11 @@ describe("a publish that fails after writing files", () => {
   it("keeps the files if the share came to exist while it was failing", async () => {
     const f = await fixture();
     const originalDelete = f.del.getMockImplementation()!;
-    f.get.mockImplementation(async (key: string) => {
+    f.head.mockImplementation(async (key: string) => {
       // Another request commits the share between this one's first look and its cleanup.
       if (key === "_sites/alice/docs" && f.put.mock.calls.length) f.json("_sites/alice/docs", { generation: 1, bytes: 1, fileCount: 1 });
       const value = f.records.get(key);
-      return value ? { customMetadata: value.customMetadata, body: new Response("").body } as never : null;
+      return value ? { customMetadata: value.customMetadata, etag: `etag:${value.body}` } as never : null;
     });
     expect((await f.request(broken())).status).toBe(400);
     expect(files(f)).toContain("sites/alice/docs/big.bin");
