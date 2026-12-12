@@ -32,6 +32,9 @@
     { "pattern": "agenthost.page/*", "zone_name": "agenthost.page" },
     { "pattern": "*.agenthost.page/*", "zone_name": "agenthost.page" }
   ],
+  // wrangler dev otherwise rewrites every request to the first route's host, and
+  // DEV_MODE only counts on a request to localhost (src/auth.ts isLocalDev).
+  "dev": { "host": "localhost" },
   "triggers": {
     // nightly retention sweep: delete shares idle past their plan's
     // retention window (see worker/src/config.ts).

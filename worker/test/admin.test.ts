@@ -7,7 +7,7 @@ const user = { tokenHash: "x", plan: "free", createdAt: 0 };
 function fixture() {
   const f = testBucket();
   f.json("_users/alice", user);
-  const post = (path: string, body: BodyInit) => handleAdmin(new Request(`https://admin.example.com/admin/api/${path}`, {
+  const post = (path: string, body: BodyInit) => handleAdmin(new Request(`http://localhost/admin/api/${path}`, {
     method: "POST", body, headers: { "content-type": "application/json" },
   }), f.env);
   return { ...f, post };
@@ -41,7 +41,7 @@ describe("account list", () => {
     f.records.set("sites/carol/old/index.html", { body: "x" });
     f.records.set("sites/dan/video/demo.mp4", { body: "x" });
     const flags = async (cursor = "") => {
-      const res = await handleAdmin(new Request(`https://admin.example.com/admin/api/users${cursor && `?cursor=${cursor}`}`), f.env);
+      const res = await handleAdmin(new Request(`http://localhost/admin/api/users${cursor && `?cursor=${cursor}`}`), f.env);
       return res.json<{ users: { username: string; hasShares: boolean }[]; cursor: string | null }>();
     };
     const first = await flags();
@@ -61,7 +61,7 @@ describe("admin page loading", () => {
       if (key === "_users/alice") await gate;
       return originalHead(key);
     });
-    const req = handleAdmin(new Request("https://admin.example.com/admin/api/sites?username=alice"), f.env);
+    const req = handleAdmin(new Request("http://localhost/admin/api/sites?username=alice"), f.env);
     try {
       await vi.waitFor(() => expect(f.list).toHaveBeenCalledOnce());
     } finally {
@@ -83,11 +83,11 @@ describe("admin page loading", () => {
     });
     const env = { ...f.env, ASSETS: { fetch } as unknown as Fetcher };
 
-    const asset = await handleAdmin(new Request("https://admin.example.com/assets/index-abc.js"), env);
+    const asset = await handleAdmin(new Request("http://localhost/assets/index-abc.js"), env);
     expect(asset.status).toBe(200);
     expect(asset.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
 
-    const revalidated = await handleAdmin(new Request("https://admin.example.com/", { headers: { "if-none-match": '"v1"' } }), env);
+    const revalidated = await handleAdmin(new Request("http://localhost/", { headers: { "if-none-match": '"v1"' } }), env);
     expect(revalidated.status).toBe(304);
   });
 });

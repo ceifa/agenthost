@@ -24,7 +24,7 @@ async function fixture() {
     method, body, headers: { authorization: `Bearer ${user}.owner`, ...(body ? { "content-length": String((body as string).length) } : {}) },
     ...({ duplex: "half" } as object),
   }), f.env);
-  const admin = (path: string, body: unknown) => handleAdmin(new Request(`https://admin.example.com/admin/api/${path}`, {
+  const admin = (path: string, body: unknown) => handleAdmin(new Request(`http://localhost/admin/api/${path}`, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   }), f.env);
   vi.stubGlobal("FixedLengthStream", class extends TransformStream<Uint8Array> { constructor(_length: number) { super(); } });
@@ -101,7 +101,7 @@ describe("a suspension", () => {
   it("is listed on the account, and refuses bad input", async () => {
     const f = await fixture();
     await f.admin("suspend", { username: "mallory" });
-    const list = await (await handleAdmin(new Request("https://admin.example.com/admin/api/users"), f.env)).json<{ users: { username: string; suspended: boolean }[] }>();
+    const list = await (await handleAdmin(new Request("http://localhost/admin/api/users"), f.env)).json<{ users: { username: string; suspended: boolean }[] }>();
     expect(Object.fromEntries(list.users.map(u => [u.username, u.suspended]))).toEqual({ alice: false, mallory: true });
     expect((await f.admin("suspend", { username: "nobody" })).status).toBe(404);
     expect((await f.admin("suspend", { username: "alice", suspended: "yes" })).status).toBe(400);

@@ -139,7 +139,9 @@ cp worker/.dev.vars.example worker/.dev.vars
 ```
 
 `DEV_MODE=1` bypasses Cloudflare Access for the admin and enables the
-`?__host=` routing override so you can reach any host locally. Then:
+`?__host=` routing override so you can reach any host locally. It only counts on
+requests to `localhost` or `127.0.0.1` (`dev.host` in `wrangler.jsonc` keeps
+`wrangler dev` there), so it opens nothing if it ever reaches production. Then:
 
 ```bash
 pnpm dev            # wrangler dev with a local (Miniflare) R2 + cache

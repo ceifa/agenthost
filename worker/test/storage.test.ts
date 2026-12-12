@@ -156,7 +156,7 @@ describe("admin and retention", () => {
     const f = testBucket(1);
     f.json("_users/a", user);
     f.json("_users/b", user);
-    const request = (query = "") => handleAdmin(new Request("https://admin.example.com/admin/api/users" + query), f.env);
+    const request = (query = "") => handleAdmin(new Request("http://localhost/admin/api/users" + query), f.env);
     const first = await (await request()).json<{ users: { username: string }[]; cursor: string }>();
     expect(first.users.map(u => u.username)).toEqual(["a"]);
     const second = await (await request("?cursor=" + encodeURIComponent(first.cursor))).json<{ users: { username: string }[]; cursor: null }>();
@@ -171,7 +171,7 @@ describe("admin and retention", () => {
     f.json("_sites/alice/docs", meta);
     f.records.set("sites/alice/docs/index.html", { body: "<body>Home</body>" });
     f.records.set("_visits/alice/docs", { body: "" });
-    const res = await handleAdmin(new Request("https://admin.example.com/admin/api/rename", { method: "POST", body: JSON.stringify({ from: "alice", to: "bob" }), headers: { "content-type": "application/json" } }), f.env);
+    const res = await handleAdmin(new Request("http://localhost/admin/api/rename", { method: "POST", body: JSON.stringify({ from: "alice", to: "bob" }), headers: { "content-type": "application/json" } }), f.env);
     expect(res.status).toBe(200);
     expect(await getMeta(f.bucket, "bob", "docs")).toEqual(meta);
     expect(await getUser(f.bucket, "bob")).toEqual(user);

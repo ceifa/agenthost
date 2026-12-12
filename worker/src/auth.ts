@@ -134,6 +134,12 @@ export function abuseMailto(env: Env, shareHost?: string): string | null {
   return `mailto:${email}?subject=${encodeURIComponent(`Abuse report${shareHost ? `: ${shareHost}` : ""}`)}`;
 }
 
+// DEV_MODE counts only on a request addressed to this machine, so a value that
+// reaches production by mistake opens nothing on the real hosts.
+export function isLocalDev(req: Request, env: Env): boolean {
+  return env.DEV_MODE === "1" && ["localhost", "127.0.0.1"].includes(new URL(req.url).hostname);
+}
+
 // Admin auth: verify the *signed* Access JWT (Cf-Access-Jwt-Assertion), not the
 // plaintext Cf-Access-Authenticated-User-Email header. The email header is only
 // trustworthy if Access is guaranteed to sit in front of every request and strip
@@ -142,9 +148,8 @@ export function abuseMailto(env: Env, shareHost?: string): string | null {
 // through Access. We then re-check the email claim against the founder allow-list
 // as defense-in-depth.
 export async function verifyAdmin(req: Request, env: Env): Promise<boolean> {
-  // Local dev has no Cloudflare Access in front of the admin host. DEV_MODE is
-  // only ever set in .dev.vars (never in production), so this bypass is safe.
-  if (env.DEV_MODE === "1") return true;
+  // Local dev has no Cloudflare Access in front of the admin host.
+  if (isLocalDev(req, env)) return true;
 
   const token = req.headers.get("cf-access-jwt-assertion");
   const teamDomain = env.ACCESS_TEAM_DOMAIN;
