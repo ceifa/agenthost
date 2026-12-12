@@ -4,7 +4,6 @@
 
 import { Hono } from "hono";
 import type { Env } from "./env";
-import { UPLOAD_URL_TTL_SECONDS } from "./config";
 import { handlePublish, routeFilePath, safePath } from "./publish";
 import { ownedShare, readJson, requireOwner, type AppContext } from "./auth";
 import { deleteSite, listSitesPage, siteFileKey, updateMeta, updateUser, RecordBusyError, type SiteMeta } from "./storage";
@@ -105,13 +104,6 @@ app.delete("/shares/:id/files/*", async (c) => {
   const path = raw === null ? null : safePath(raw);
   const object = path && !meta.pending?.[path] ? await c.env.SITES.head(siteFileKey(owner.username, id, path)) : null;
   if (!object) return c.json({ error: "file not found" }, 404);
-  // An upload URL keeps working after its file is deleted, and what it put back
-  // would count nowhere; it cannot outlive the file by more than its TTL.
-  const live = object.uploaded.getTime() + UPLOAD_URL_TTL_SECONDS * 1000 - Date.now();
-  if (live > 0) {
-    const wait = Math.ceil(live / 1000);
-    return c.json({ error: `this file was written in the last ${UPLOAD_URL_TTL_SECONDS / 60} minutes and an upload URL for it may still work; retry in ${wait} seconds` }, 409, { "retry-after": String(wait) });
-  }
   await c.env.SITES.delete(object.key);
   const next = await updateMeta(c.env.SITES, owner.username, id, current => current && {
     ...current,

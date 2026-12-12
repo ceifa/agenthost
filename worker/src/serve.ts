@@ -4,7 +4,7 @@
 
 import type { Env } from "./env";
 import { AUTH_COOKIE_PREFIX, LEGACY_AUTH_COOKIE_PREFIX, CACHE_MAX_BYTES, RENDER_VERSION, LIVE, RECORD_TTL_MS } from "./config";
-import { sha256Hex, contentTypeFor, encodePath, shareUrl, siteHost, timingSafeEqual } from "./ids";
+import { sha256Hex, clientIp, contentTypeFor, encodePath, shareUrl, siteHost, timingSafeEqual } from "./ids";
 import { checkAccessKey, getCookies, PRIVATE_HEADERS, type KeyLogin } from "./auth";
 import { committedFiles, getMeta, listAll, mapBounded, siteFileKey, sitePrefix, visitKey, type SiteMeta } from "./storage";
 import { renderDoc, homeDoc, loadDocIndexCached, readMarkdownSource, type LoadedDocIndex } from "./markdown";
@@ -373,7 +373,7 @@ export async function handleSite(
   const cookieNames = [AUTH_COOKIE_PREFIX + siteId, LEGACY_AUTH_COOKIE_PREFIX + siteId];
   // Only for a request the share's last-seen record would let in: any at all
   // when it was open, else one offering the key that record holds the hash of.
-  // That costs a hash and no I/O. Without a hint, the record decides first.
+  // That costs a hash and no I/O.
   const promising = async (seen: Hint) => {
     if (seen.meta?.tombstone) return false;
     if (seen.open) return true;
@@ -385,10 +385,18 @@ export async function handleSite(
     return false;
   };
   let ahead: { gen: Gen; target: Promise<Target | null>; body: Promise<Response | undefined>; settle: (g: number | null) => void } | null = null;
-  if (readable && hint && await promising(hint)) {
+  // A location that hasn't seen the share lately can't check the key, so it
+  // takes a key or cookie on trust, a few times a minute per caller: past that a
+  // junk key would buy a listing and file reads for the price of a request.
+  const start = !readable ? false : hint ? await promising(hint)
+    : (url.searchParams.has("k") || getCookies(req, cookieNames).length > 0) &&
+      (await env.ACCESS_LIMITER.limit({ key: `${clientIp(req)}:ahead` })).success;
+  if (start) {
     let settle!: (g: number | null) => void;
-    // The caches are asked under the hint's generation, and R2 only for what they lack.
-    const gen: Gen = { guess: hint.gen, confirmed: new Promise(resolve => (settle = resolve)), cached: false };
+    // With a hint, the caches are asked under its generation, and R2 only for
+    // what they lack. Without one this location has not served the share
+    // lately, so its caches are skipped and the files read straight from R2.
+    const gen: Gen = { guess: hint?.gen ?? null, confirmed: new Promise(resolve => (settle = resolve)), cached: false };
     const target = resolveTargetCached(env, ctx, username, siteId, rest, gen, req, asFile);
     // A route that came without its object is in the caches: ask for the body
     // too, unless the answer is likely to be a 304 or is a HEAD.

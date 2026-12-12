@@ -100,9 +100,10 @@ export async function completeUpload(c: AppContext): Promise<Response> {
   const reserved = path ? meta.pending?.[path] : undefined;
   if (!path || !reserved) return c.json({ error: "no pending upload at that path" }, 404);
 
-  // A HEAD first, so a path never uploaded costs no LIST.
+  // One LIST both finds the upload and recounts the tree.
   const key = siteFileKey(owner.username, id, path);
-  const object = await c.env.SITES.head(key);
+  const listed = await listAll(c.env.SITES, sitePrefix(owner.username, id));
+  const object = listed.find(o => o.key === key);
   if (!object) return c.json({ error: "upload not found in R2 — PUT the file before completing" }, 409);
   // Each write starts from the record as it is now: a publish or another upload
   // may have committed since this request read it.
@@ -117,7 +118,6 @@ export async function completeUpload(c: AppContext): Promise<Response> {
     return c.json({ error: `uploaded size is ${object.size}; expected ${reserved.bytes}; object deleted` }, 400);
   }
 
-  const listed = await listAll(c.env.SITES, sitePrefix(owner.username, id));
   const next = await updateMeta(c.env.SITES, owner.username, id, current => {
     if (!current) return null;
     const pending = without(current);

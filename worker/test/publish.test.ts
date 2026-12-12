@@ -338,27 +338,6 @@ describe("changes committed while a publish is in flight", () => {
     expect((await getMeta(f.bucket, "alice", "docs"))!.pending).toEqual({ "demo.mp4": { bytes: 1000, expiresAt: expect.any(Number) } });
     expect(await userUsage(f.bucket, "alice")).toBe(1006);
   });
-
-  // Regression: a new share committed after the account was suspended had no
-  // record for the suspension to take down, so it served.
-  it.each([
-    ["suspended", (f: { json: (k: string, v: unknown) => void }) => f.json("_users/alice", { tokenHash: "x", plan: "free", createdAt: 0, suspended: true })],
-    ["deleted", (f: { records: Map<string, unknown> }) => f.records.delete("_users/alice")],
-  ])("does not create a share for an account %s meanwhile", async (_, change) => {
-    const f = await fixture();
-    let release!: () => void;
-    const held = new Promise<void>(resolve => (release = resolve));
-    const body = new ReadableStream<Uint8Array>({
-      async start(c) { c.enqueue(new TextEncoder().encode("# sl")); await held; c.enqueue(new TextEncoder().encode("ow")); c.close(); },
-    });
-    const publishing = f.request(body, { "content-length": "6" });
-    await vi.waitFor(() => expect(f.head).toHaveBeenCalledWith("_sites/alice/docs"));
-    change(f);
-    release();
-    expect(await (await publishing).json()).toEqual({ error: "account suspended" });
-    expect(f.records.has("_sites/alice/docs")).toBe(false);
-    expect([...f.records.keys()].filter(k => k.startsWith("sites/"))).toEqual([]);
-  });
 });
 
 // Regression: files a failed publish had already written stayed in the bucket.

@@ -378,18 +378,14 @@ describe("opening a share link", () => {
     await f.settle();
   });
 
-  // Regression: the limiter was asked only after a wrong key, so the right one
-  // always got through, and it counted every owner's share of a name together.
-  it("asks the limiter before comparing a key, per owner and share", async () => {
+  // Regression: shares named alike by different owners counted their guesses together.
+  it("counts wrong keys per owner and share", async () => {
     const f = locked({ "index.html": "<body>Home</body>" });
     f.limiter.limit.mockResolvedValue({ success: false });
-    const res = await f.request("/?k=key", { "cf-connecting-ip": "203.0.113.9" });
+    const res = await f.request("/?k=wrong", { "cf-connecting-ip": "203.0.113.9" });
     expect(res.status).toBe(429);
-    expect(res.headers.get("set-cookie")).toBeNull();
-    expect(f.limiter.limit.mock.calls).toEqual([[{ key: "203.0.113.9:u-docs" }]]);
-    // A reader whose cookie lets them in is not counted.
-    expect((await f.request("/?k=key", { cookie: "__Host-as_auth_docs=key" })).status).toBe(200);
-    expect(f.limiter.limit).toHaveBeenCalledOnce();
+    expect(f.limiter.limit.mock.calls.map(([{ key }]) => key).filter(key => !key.endsWith(":ahead"))).toEqual(["203.0.113.9:u-docs"]);
+    await res.text();
     await f.settle();
   });
 
@@ -634,13 +630,13 @@ describe("work started while the record is read", () => {
     { name: "an HTML page", files: { "index.html": "<body>Home</body>" }, path: "/?k=key", reads: ["README.md", "index.html"] },
     { name: "a Markdown home", files: { "README.md": "# Home" }, path: "/?k=key", reads: ["README.md", "index.html"] },
     { name: "an asset", files: { "app.css": "body{}" }, path: "/app.css", reads: ["app.css"] },
-  ])("reads $name from R2 alongside the record once this location has seen the share", async ({ files, path, reads }) => {
+  ])("reads $name from R2 alongside the record on a first visit with a key", async ({ files, path, reads }) => {
     const f = locked(files);
-    await f.seen();
     const release = holdRecord(f);
     const serving = f.request(path, { cookie: path.includes("k=") ? "" : "__Host-as_auth_docs=key" });
     // The content is on its way before the record has answered.
     await vi.waitFor(() => expect(contentReads(f).sort()).toEqual(reads));
+    expect(lookups(f)).toEqual(["as-hints.internal"]);
     release();
     const res = await serving;
     expect(res.status).toBe(200);
@@ -651,8 +647,9 @@ describe("work started while the record is read", () => {
     expect(stored(f).some(url => url.startsWith("https://as-routes.internal/u/docs/g1/"))).toBe(true);
   });
 
-  it("waits for the record on a first visit, key or not", async () => {
+  it("waits for the record on a first visit once the caller has used its allowance", async () => {
     const f = locked({ "index.html": "<body>Home</body>" });
+    f.limiter.limit.mockImplementation(async ({ key }) => ({ success: !key.endsWith(":ahead") }));
     const release = holdRecord(f);
     const serving = f.request("/?k=key");
     await new Promise(resolve => setTimeout(resolve, 20));
@@ -745,7 +742,7 @@ describe("work started while the record is read", () => {
 
   // Regression: any ?k or cookie at all used to start the route's R2 reads (a
   // LIST and GETs for "/") before the record had a say.
-  describe("costs only the record read for a credential that cannot pass", () => {
+  describe("costs only the record read for a credential that cannot pass, past the caller's allowance", () => {
     const offers = [
       { name: "a junk key", path: "/?k=junk" },
       { name: "a fake cookie", headers: { cookie: "__Host-as_auth_docs=junk" } },
@@ -758,8 +755,11 @@ describe("work started while the record is read", () => {
     });
     const onlyTheRecord = { heads: controlKeys, gets: 0, lists: 0 };
 
+    const spent = (f: ReturnType<typeof fixture>) => f.limiter.limit.mockImplementation(async ({ key }) => ({ success: !key.endsWith(":ahead") }));
+
     it.each(offers)("on a share that does not exist: $name", async ({ path = "/", headers }) => {
       const f = fixture({ "index.html": "<body>Home</body>" });
+      spent(f);
       f.bucket.head.mockImplementation(async () => null);
       expect((await f.request(path, headers)).status).toBe(404);
       await f.settle();
@@ -768,6 +768,7 @@ describe("work started while the record is read", () => {
 
     it.each(offers)("on a private share: $name", async ({ path = "/", headers }) => {
       const f = locked({ "index.html": "<body>Secret</body>", "README.md": "# Secret" });
+      spent(f);
       expect((await f.request(path, headers)).status).toBe(401);
       await f.settle();
       expect(r2(f)).toEqual(onlyTheRecord);

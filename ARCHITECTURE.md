@@ -283,9 +283,10 @@ tar cf - -C ./dist . | curl -s -X PUT --data-binary @- https://agenthost.page/sh
    The write is conditional on the version of the record read in step 3 (or on there being
    none, for a new account), so the usual commit is one PUT with no read before it; if
    the record changed while the body streamed, the conditional write fails and the commit
-   re-reads and re-applies, as every other writer does. A share's first record is written
-   only after reading the account again: a suspension that landed while the body streamed
-   had no record to take down, so the publish answers 403 and deletes its files instead.
+   re-reads and re-applies, as every other writer does. The account is not read again
+   at commit: a publish already streaming when its account is suspended can still create
+   one share, which the admin takes down like any other. Checking would put an R2 round
+   trip on every new share.
 7. **Respond 200 JSON:**
 
    ```json
@@ -327,9 +328,9 @@ The PUT lands on the live key, before completion. A reader who misses the cache 
 window gets the new file a little early — the same non-atomic window publish already
 accepts; staging plus a server-side copy would double the writes of a 5 GB file to close
 it. A presigned URL also keeps working for its 15 minutes whatever happens to the file, so
-`DELETE /shares/{id}/files/{path}` refuses (409, with `Retry-After`) a file written less
-than 15 minutes ago: the URL could put it back where no record counts it. R2 only knows
-when a file was written, not how, so a file a publish just wrote waits too. An upload
+an owner who deletes a file it just uploaded can put it back where no record counts it.
+Accepted: it stores bytes on the owner's own share, one URL at a time, and refusing fresh
+deletes would make every agent that cleans up after a publish wait 15 minutes. An upload
 never completed is deleted by the sweep, with its reservation, after a day.
 Presigning needs a bucket-scoped R2 S3 key as Worker secrets. R2 caps a single PUT at 5 GB,
 which is the paid per-file cap.
@@ -392,15 +393,16 @@ Worker on `*.agenthost.page/*`, `run_worker_first` enabled:
      (`https://as-hints.internal/{username}/{siteId}`). It is rewritten by every fresh
      record read, by the `/_gen` poll (so the reload that follows a publish starts from
      the new generation), and by every record write. The route and body caches are asked
-     under its generation and R2 only for what they lack. Without a hint there is no head
-     start: the record is read first, as it always was.
-   - **Who gets it**: any request when the hint says the share is public; otherwise one
-     whose `?k` or cookie hashes to the key hash in the hint's record copy, of any age.
-     That check is one SHA-256 and no I/O. Whether `?k` or a cookie is merely *present*
-     decides nothing, so a junk key or a fake cookie on a private or nonexistent share
-     costs the one record read, never a listing or file probes. The price is that the
-     first open of a share link at a location that has not seen the share waits for the
-     record; `warmShare` covers the publisher's location.
+     under its generation and R2 only for what they lack. Without one, this location has
+     not served the share lately, so the caches are skipped and the files are read
+     straight from R2.
+   - **Who gets it**: with a hint, any request when it says the share is public;
+     otherwise one whose `?k` or cookie hashes to the key hash in the hint's record copy,
+     of any age (one SHA-256, no I/O). Without a hint the key can't be checked, so a
+     request carrying `?k` or this share's cookie gets it on trust, up to `ACCESS_LIMITER`
+     per caller under one shared key: a first open of a link stays one round trip, while
+     junk keys sent to cold or nonexistent shares stop buying listings and file reads past
+     a few a minute. A request with nothing to offer starts nothing.
 
    What a cache said under a guessed generation is used only if the record confirms that
    generation; a file read from R2 is good whatever the generation turned out to be, since
@@ -721,8 +723,8 @@ Three tiers, friction-zero default, founder-gated upgrades:
   A rename keeps the token's secret but changes its prefix: the owner now sends
   `{newname}.{secret}`. The customer's URLs change anyway, so they have to be told either way;
   an alias record for the old name was rejected as permanent machinery for a rare,
-  operator-driven event. Rename first suspends the old name, so a publish under it that
-  was verified earlier cannot land after its files have moved. It then copies every file
+  operator-driven event. Rename first suspends the old name, so no publish under it
+  starts once the copy has begun; one already streaming can still land a share there. It then copies every file
   through the Worker: no CPU and no duration limit, but a GET and a PUT per object, so on
   Workers Free (50 subrequests) it fails past about twenty objects and is not resumable.
 

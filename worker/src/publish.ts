@@ -21,7 +21,6 @@ import { gunzipStream } from "./gunzip";
 import { peek, isGzip, isTar, isZip, sniffDocKind } from "./sniff";
 import {
   putUser,
-  getUser,
   getMeta,
   readMeta,
   updateMeta,
@@ -471,30 +470,17 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
   // version read before the stream, so an untouched record costs no second
   // read. Mint an access key only on a share's first publish; redeploys keep
   // the key and visibility so share links keep working.
-  //
-  // A new share is checked against the account once more: a suspension that
-  // landed while the body streamed has no record of it to take down.
   const now = Date.now();
-  const meta = await updateMeta(env.SITES, username, siteId, async (current): Promise<SiteMeta | null> => {
-    if (!current && !isNewUser) {
-      const user = await getUser(env.SITES, username);
-      if (!user || user.suspended) return null;
-    }
-    return {
-      ...current,
-      ...(current?.accessKey || current?.keyHash ? {} : { accessKey: generateAccessKey() }),
-      generation: (current?.generation ?? 0) + 1,
-      createdAt: current?.createdAt ?? now,
-      lastDeployAt: now,
-      bytes: totalBytes,
-      fileCount,
-      public: current?.public ?? false,
-    };
-  }, seen);
-  if (!meta) {
-    await discardWritten();
-    return json({ error: "account suspended" }, 403);
-  }
+  const meta = (await updateMeta(env.SITES, username, siteId, (current): SiteMeta => ({
+    ...current,
+    ...(current?.accessKey || current?.keyHash ? {} : { accessKey: generateAccessKey() }),
+    generation: (current?.generation ?? 0) + 1,
+    createdAt: current?.createdAt ?? now,
+    lastDeployAt: now,
+    bytes: totalBytes,
+    fileCount,
+    public: current?.public ?? false,
+  }), seen))!;
 
   if (ctx) {
     const prefix = sitePrefix(username, siteId);

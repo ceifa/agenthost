@@ -95,14 +95,6 @@ describe("uploads into a share", () => {
     expect(await res.json()).toMatchObject({ path: "mídia/vídeo #1.mp4", bytes: 4, fileCount: 1 });
   });
 
-  it("finds a path never uploaded without listing the share", async () => {
-    const f = await fixture();
-    await f.call("POST", "/shares/demo/uploads/prepare/video.mp4", { bytes: 4 });
-    f.list.mockClear();
-    expect((await f.call("POST", "/shares/demo/uploads/complete/video.mp4")).status).toBe(409);
-    expect(f.list).not.toHaveBeenCalled();
-  });
-
   // Regression: reservations grew the record without bound, so an owner could
   // fill R2's metadata limit and leave a takedown no room to write.
   it("keeps the record under its size budget however long the pending paths", async () => {
@@ -117,21 +109,6 @@ describe("uploads into a share", () => {
     expect(await refused!.json()).toEqual({ error: expect.stringContaining("too many uploads pending") });
     const json = f.records.get("_sites/alice/demo")!.customMetadata!.json!;
     expect(new TextEncoder().encode(json).length).toBeLessThanOrEqual(MAX_RECORD_BYTES);
-  });
-
-  // Regression: deleting an uploaded file left its presigned URL working, and
-  // what it put back counted against no quota.
-  it("won't delete a file while an upload URL for it may still work", async () => {
-    const f = await fixture();
-    f.json("_sites/alice/demo", { generation: 1, bytes: 4, fileCount: 1, accessKey: "key", public: false, createdAt: 0, lastDeployAt: 0 });
-    f.records.set("sites/alice/demo/video.mp4", { body: "data", uploaded: new Date(Date.now() - 60_000) });
-    const res = await f.call("DELETE", "/shares/demo/files/video.mp4");
-    expect(res.status).toBe(409);
-    expect(Number(res.headers.get("retry-after"))).toBeGreaterThan(800);
-    expect(f.records.has("sites/alice/demo/video.mp4")).toBe(true);
-    expect((await getMeta(f.bucket, "alice", "demo"))!.bytes).toBe(4);
-    f.records.set("sites/alice/demo/video.mp4", { body: "data", uploaded: new Date(Date.now() - 16 * 60_000) });
-    expect(await (await f.call("DELETE", "/shares/demo/files/video.mp4")).json()).toMatchObject({ bytes: 0, fileCount: 0 });
   });
 
   it("deletes an upload whose size doesn't match the reservation", async () => {

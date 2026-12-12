@@ -121,10 +121,6 @@ export async function checkAccessKey(
     status,
     headers: { ...base, "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
   });
-  // Asked before the key is compared, so past the limit even the right key is
-  // turned away. It slows online guessing per IP; the keyspace is what makes
-  // brute force infeasible, and each attempt still costs an invocation.
-  if (k && gate.throttle !== false && !(await env.ACCESS_LIMITER.limit({ key: `${clientIp(req)}:${gate.limiterKey}` })).success) return prompt(429);
   if (k && await matches(k)) {
     const cookie = `${gate.cookieNames[0]}=${k}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${AUTH_COOKIE_MAX_AGE}`;
     return {
@@ -140,7 +136,10 @@ export async function checkAccessKey(
       },
     };
   }
-  return prompt(401);
+  // Wrong key: slow the guessing before re-prompting. The keyspace is what makes
+  // brute force infeasible; this only spares a reader's key a busy guesser.
+  const limited = !!k && gate.throttle !== false && !(await env.ACCESS_LIMITER.limit({ key: `${clientIp(req)}:${gate.limiterKey}` })).success;
+  return prompt(limited ? 429 : 401);
 }
 
 // Where to report a share, when the operator has set a contact: a mailto with
