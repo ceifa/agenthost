@@ -5,10 +5,11 @@
 //   pnpm wrangler secret put ACCESS_AUD
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { writeWranglerConfig } from "./deploy-config.mjs";
+import { abuseEmail, writeWranglerConfig } from "./deploy-config.mjs";
 
 const config = writeWranglerConfig();
 const args = process.argv.slice(2);
+if (args[0] === "deploy" && !abuseEmail()) console.warn("warning: ABUSE_EMAIL is unset, so no \"Report abuse\" link is shown (DEPLOYING.md §1)");
 const worker = fileURLToPath(new URL("../worker", import.meta.url));
 // Run Wrangler's entry point with this Node directly: no shell and no pnpm
 // shim, so it behaves the same on Windows.
