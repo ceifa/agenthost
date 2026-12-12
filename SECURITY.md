@@ -6,8 +6,7 @@ agenthost is a one-person open-source project. Thanks for helping keep it safe.
 
 Report it privately through GitHub: **Security > Report a vulnerability** on
 [ceifa/agenthost](https://github.com/ceifa/agenthost/security/advisories/new). Please don't open a
-public issue. Include what you found, how to reproduce it, and what it lets someone do. Expect a
-first reply within a week.
+public issue. Include what you found, how to reproduce it, and what it lets someone do.
 
 In scope:
 

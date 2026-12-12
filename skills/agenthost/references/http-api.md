@@ -69,8 +69,8 @@ JSON `{ "error": "<message>" }`:
 | 401 | Missing or malformed `Authorization`. |
 | 403 | Wrong owner token, a suspended account, or deleting a share that was taken down. |
 | 404 | No such share, file or pending upload. |
-| 409 | Completing an upload whose file never arrived. |
-| 413 | Out of account storage, over 1000 files, or a file over 5 GB. |
+| 409 | Completing an upload whose file never arrived, or deleting a file written in the last 15 minutes (retry after `Retry-After` seconds). |
+| 413 | Out of account storage, over 1000 files, a file over 5 GB, or too many uploads pending on one share. |
 | 429 | Rate limited. Back off and retry. |
 | 503 | This server has large-file uploads switched off. |
 
