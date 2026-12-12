@@ -46,7 +46,8 @@ uniqueness-race that would otherwise need a Durable Object).
   no purge API, no mixed assets.
 - **Cloudflare Access** — founder-only auth in front of the admin (`admin.agenthost.page`).
   The Worker verifies the Access JWT and the request's origin (§6.6).
-- **Rate limiting** — per-IP Workers rate-limit bindings on publishes and uploads. No DO.
+- **Rate limiting** — Workers rate-limit bindings: per IP on publishes, uploads and
+  signups, per account on the owner API. No DO.
 - **Wildcard DNS + Worker route** — proxied `*` A-record (`192.0.2.1` dummy) + route
   `*.agenthost.page/*`. Free Universal SSL covers the **single-level** wildcard
   `*.agenthost.page` on all plans (verified — no Enterprise/ACM needed).
@@ -454,7 +455,9 @@ apex domain's search reputation from spam/phishing content. **Only the landing p
 
 **`/llms.txt`** is served at the apex (`agenthost.page/llms.txt`) — a machine-readable
 description of how to publish, so any agent that lands on the domain can self-serve. (This
-is the apex/landing surface, distinct from a site's own files.)
+is the apex/landing surface, distinct from a site's own files.) Only `agenthost.page` lists
+the repo and registry installs of the skill, which publish there; another instance points
+at its own `/skill/`.
 
 **Rollback:** not instant — no history is kept (overwrite-in-place). To revert, re-publish
 the previous build.
@@ -739,6 +742,16 @@ the rate limits are. Two things make them hold:
   strangers, and it never slows a caller that sends its token. The rate-limit binding
   counts per minute and per location, so this is a brake, not a daily budget; a billing
   notification in the Cloudflare dashboard is the backstop for the bill itself.
+- `SIGNUP_IP_LIMITER` holds each caller to 3 new accounts a minute and is checked first,
+  so a refused caller spends nothing of the shared budget. Without it two addresses could
+  drain `SIGNUP_LIMITER` and turn away every new user in that location; now it takes about
+  twenty.
+
+**What a token can cost.** One token is enough to loop the owner API, and every call is
+R2 work: a LIST for `GET /shares` or completing an upload, a record write for visibility,
+key rotation or the account. `OWNER_LIMITER` counts every owner call per account (120 a
+minute) once the token verifies, so switching addresses doesn't help; a wrong token costs
+one HEAD and isn't counted. Publishes don't go through it; prepares count against both.
 
 ### Retention sweep (cron)
 
@@ -795,7 +808,8 @@ Public-by-default publishing means day-one abuse risk. Controls, **no Durable Ob
 
 - **`X-Robots-Tag: noindex`** on all shares (§6) so spam/phishing can't ride the
   domain's search reputation.
-- **Per-IP rate limits** on publishes, uploads and wrong access keys.
+- **Rate limits**: per IP on publishes, uploads, signups and wrong access keys; per
+  account on every owner call.
 - **Size/count/quota caps** (above), enforced during untar.
 - **Takedown** in the admin (§8): the share serves 410. It holds against its owner: a
   publish keeps it (the record is updated, never replaced, §4), and the owner can't delete
