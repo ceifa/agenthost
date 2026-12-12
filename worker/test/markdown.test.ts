@@ -269,7 +269,7 @@ Same heading twice.
     expect(multi).toContain('<script type="speculationrules">');
     expect(multi).toContain('.sidebar a, .pager a');
     expect(multi).toContain('<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>');
-    expect(multi).toContain('<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs">');
+    expect(multi).toContain('<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.esm.min.mjs">');
   });
 
   it("resolves every curated highlight.js language and alias lazily and rejects prototype keys", async () => {
