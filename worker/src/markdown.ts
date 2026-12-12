@@ -1,6 +1,6 @@
 // Server-side markdown → GitBook-style HTML (sidebar nav + rendered content).
 
-import { Marked } from "marked";
+import { Marked, Renderer } from "marked";
 import { markdownShell, esc } from "./templates";
 import { highlightCode, languageName } from "./highlight";
 import { listAll, sitePrefix } from "./storage";
@@ -75,6 +75,7 @@ interface Heading {
 function createParser(headings: Heading[]) {
   const seen = new Map<string, number>();
   let highlightRemaining = RENDER_LIMITS.highlightTotalChars;
+  let imageCount = 0;
   const parser = new Marked({ gfm: true, breaks: false });
   parser.use({
     renderer: {
@@ -106,6 +107,17 @@ function createParser(headings: Heading[]) {
         // h1 is the page title — no self-link, it would only add noise.
         const anchor = depth === 1 ? "" : `<a class="anchor" href="#${id}" aria-label="Link to this section">#</a>`;
         return `<h${depth} id="${id}">${html}${anchor}</h${depth}>\n`;
+      },
+      // Wrap GFM tables at render time so the client doesn't reparent and reflow them on load.
+      table(token) {
+        return `<div class="scroll">${Renderer.prototype.table.call(this, token)}</div>\n`;
+      },
+      // Keep the first image eager for LCP; decode asynchronously and lazy-load the rest.
+      image(token) {
+        const html = Renderer.prototype.image.call(this, token);
+        if (!html.startsWith("<img ")) return html;
+        const attrs = imageCount++ === 0 ? ' decoding="async"' : ' loading="lazy" decoding="async"';
+        return html.slice(0, -1) + attrs + ">";
       },
     },
   });

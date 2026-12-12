@@ -18,12 +18,16 @@ export function esc(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
-const SHELL_CSS = `
+function compactCss(css: string): string {
+  return css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s*\n\s*/g, "").trim();
+}
+
+const SHELL_CSS = compactCss(`
 :root{--bg:#0c0d0f;--fg:#e9e7e2;--muted:#83868c;--accent:#f2b544;--card:#141518;--border:#23252a}
 *{box-sizing:border-box}
 body{margin:0;font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--fg)}
 a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-`;
+`);
 
 export function interstitialHtml(opts: { siteId: string; apexHost: string; wrong?: boolean; abuse?: string | null }): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -64,11 +68,13 @@ export function shareWidget(shareUrl: string): string {
 // markup allows, so the page's own scripts see the URL they would after one.
 export const STRIP_KEY_SCRIPT = `<script>(function(){try{var u=new URL(location.href);u.searchParams.delete("k");history.replaceState(history.state,"",u.pathname+u.search+u.hash)}catch(e){}})()</script>`;
 
+const LIVE_CFG = esc(JSON.stringify(LIVE));
+
 // Live reload, injected next to the Share widget on every served HTML page. The
 // behaviour is documented in client/live.ts; the version tag and the LIVE tuning
 // constants ride along as data- attributes so config.ts stays the single source.
 export function liveScript(version: string, lastDeployAt = 0): string {
-  return `<script data-version="${esc(version)}" data-deployed-at="${lastDeployAt}" data-cfg="${esc(JSON.stringify(LIVE))}">${LIVE_JS}</script>`;
+  return `<script data-version="${esc(version)}" data-deployed-at="${lastDeployAt}" data-cfg="${LIVE_CFG}">${LIVE_JS}</script>`;
 }
 
 // Docs shell: a reading page. Prose is set in a system old-style serif at a
@@ -76,7 +82,7 @@ export function liveScript(version: string, lastDeployAt = 0): string {
 // are in the system sans, code in mono. No accent color — ink, one muted grey
 // and a wash for code — so the document's own content is the only thing that
 // stands out. Follows the reader's color scheme both ways.
-const DOC_CSS = `
+const DOC_CSS = compactCss(`
 :root{color-scheme:light dark;--measure:800px;--gutter:48px;
 --bg:#fff;--fg:#242422;--dim:#6d6c68;--line:#e6e5e1;--wash:#f4f4f1;--sel:rgba(36,36,34,.14);
 --serif:"Iowan Old Style","Palatino Linotype",Palatino,"URW Palladio L",P052,Georgia,serif;
@@ -313,7 +319,13 @@ article{animation:none}
 .content{padding:0}article{display:block!important;max-width:none}
 pre,:not(pre)>code{background:0}
 }
-`;
+`);
+
+const MERMAID_URL = "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+const MERMAID_HEAD = `<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin><link rel="modulepreload" href="${MERMAID_URL}">`;
+// Prefetch sibling doc pages on hover/pointerdown: Chromium's speculation rules
+// cache serves them even with Cache-Control: private, no-cache.
+const DOC_PREFETCH = `<script type="speculationrules">{"prefetch":[{"where":{"and":[{"selector_matches":".sidebar a, .pager a"},{"not":{"selector_matches":"[aria-current]"}}]},"eagerness":"moderate"}]}</script>`;
 
 // Hamburger / close, drawn once and swapped by the nav checkbox in CSS.
 const MENU_ICONS =
@@ -334,7 +346,7 @@ export function markdownShell(opts: {
   // lazily as an ES module only on pages that actually use a ```mermaid fence,
   // and themed to whatever scheme the reader's OS is in.
   const mermaidScript = opts.mermaid
-    ? `<script type="module">import m from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";m.initialize({startOnLoad:true,theme:matchMedia("(prefers-color-scheme:dark)").matches?"dark":"neutral"});</script>`
+    ? `<script type="module">import m from "${MERMAID_URL}";m.initialize({startOnLoad:true,theme:matchMedia("(prefers-color-scheme:dark)").matches?"dark":"neutral"});</script>`
     : "";
   const toc = opts.tocHtml
     ? `<aside class="toc"><h2>On this page</h2>${opts.tocHtml}</aside>`
@@ -344,10 +356,11 @@ export function markdownShell(opts: {
   const nav = opts.sidebarHtml
     ? `<nav class="sidebar"><label class="nav-btn" for="nav" aria-hidden="true">${MENU_ICONS}</label><a class="site" href="/">${esc(opts.siteId)}</a>${opts.sidebarHtml}</nav>`
     : "";
+  const prefetch = nav || pager ? DOC_PREFETCH : "";
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
-<title>${esc(opts.title)} · ${esc(opts.siteId)}</title>
+<title>${esc(opts.title)} · ${esc(opts.siteId)}</title>${opts.mermaid ? `\n${MERMAID_HEAD}` : ""}
 <style>${DOC_CSS}</style><script>${ENTRANCE_JS}</script></head><body>
 ${nav ? '<input type="checkbox" id="nav" class="nav-state" aria-label="Menu">' : ""}
 <input type="checkbox" id="raw" class="raw-state" aria-label="Show markdown source">
@@ -357,7 +370,7 @@ ${nav}
 <div class="doc-actions"><label class="act" for="raw"><span class="source">View Markdown</span><span class="rendered">View page</span></label></div>
 <article>${opts.contentHtml}</article><pre class="raw" id="raw-src">${esc(opts.source)}</pre>${pager}</main>
 ${toc}</div>
-<script>${DOC_JS}</script>${mermaidScript}</body></html>`;
+<script>${DOC_JS}</script>${prefetch}${mermaidScript}</body></html>`;
 }
 
 export function formatBytes(bytes: number): string {
@@ -376,7 +389,7 @@ const fileHref = (path: string) => "/" + encodePath(path);
 function preview(path: string, contentType: string): string {
   const src = esc(fileHref(path));
   const type = contentType.split(";")[0]!;
-  if (type.startsWith("image/")) return `<img class="preview" src="${src}" alt="">`;
+  if (type.startsWith("image/")) return `<img class="preview" src="${src}" alt="" fetchpriority="high" decoding="async">`;
   if (type.startsWith("video/")) return `<video class="preview" src="${src}" controls preload="metadata"></video>`;
   if (type.startsWith("audio/")) return `<audio class="preview" src="${src}" controls preload="metadata"></audio>`;
   if (type === "application/pdf") return `<iframe class="preview pdf" src="${src}" title="${esc(path)}"></iframe>`;
@@ -388,6 +401,9 @@ function preview(path: string, contentType: string): string {
 export function fileIndexHtml(opts: { siteId: string; files: { path: string; bytes: number; contentType: string }[] }): string {
   const { files } = opts;
   const single = files.length === 1 ? files[0]! : null;
+  const preload = single && single.contentType.split(";")[0]!.startsWith("image/")
+    ? `<link rel="preload" as="image" href="${esc(fileHref(single.path))}">`
+    : "";
   const download = (path: string) => `${esc(fileHref(path))}?download`;
   const body = single
     ? `${preview(single.path, single.contentType)}
@@ -397,7 +413,7 @@ export function fileIndexHtml(opts: { siteId: string; files: { path: string; byt
 ${files.length ? `<ul class="files">${files.map(f => `<li><a href="${esc(fileHref(f.path))}">${esc(f.path)}</a><span>${esc(formatBytes(f.bytes))}</span><a class="dl" href="${download(f.path)}" aria-label="Download ${esc(f.path)}">↓</a></li>`).join("")}</ul>` : ""}`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow"><title>${esc(single?.path ?? opts.siteId)} · agenthost</title>
+<meta name="robots" content="noindex,nofollow"><title>${esc(single?.path ?? opts.siteId)} · agenthost</title>${preload}
 <style>
 :root{color-scheme:light dark;--bg:#f5f7fa;--surface:#fff;--text:#111827;--muted:#667085;--line:#d9dee7;--button:#1d4ed8;--button-text:#fff;--shadow:0 18px 50px rgba(28,39,60,.10)}
 @media(prefers-color-scheme:dark){:root{--bg:#0d1117;--surface:#161b22;--text:#f0f3f6;--muted:#9aa7b5;--line:#30363d;--button:#4f8cff;--button-text:#07101f;--shadow:0 18px 50px rgba(0,0,0,.32)}}

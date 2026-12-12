@@ -43,6 +43,9 @@ function fixture(files: Record<string, string>, types: Record<string, string> = 
       };
     }),
     head: vi.fn(async (key: string) => {
+      if (key === "_sites/u/docs") {
+        return { key, size: 0, etag: '"meta-etag"', httpEtag: '"meta-etag"', uploaded: new Date("2026-01-01T00:00:00Z"), customMetadata: { json: JSON.stringify(meta) }, writeHttpMetadata: () => {} };
+      }
       const content = objects.get(key);
       return content === undefined ? null : { key, size: content.length, httpEtag: '"fixture-etag"', uploaded: new Date("2026-01-01T00:00:00Z"), writeHttpMetadata: (headers: Headers) => { if (types[key.slice(prefix.length)]) headers.set("content-type", types[key.slice(prefix.length)]!); } };
     }),
@@ -80,7 +83,7 @@ describe("serving I/O budgets", () => {
     const f = fixture({ "index.html": "<body>Home</body>" });
     expect(await (await f.request()).text()).toContain("Home");
     expect(f.bucket.get.mock.calls.filter(([key]) => key === prefix + "index.html")).toHaveLength(1);
-    expect(f.bucket.head).not.toHaveBeenCalled();
+    expect(f.bucket.head.mock.calls.map(([key]) => key)).toEqual(controlKeys);
     await f.settle();
   });
 
@@ -94,7 +97,8 @@ describe("serving I/O budgets", () => {
     const unchanged = await f.request("/", { "if-none-match": etag });
     expect(unchanged.status).toBe(304);
     expect(await unchanged.text()).toBe("");
-    expect(f.bucket.get.mock.calls.map(([key]) => key)).toEqual(controlKeys);
+    expect(f.bucket.get).not.toHaveBeenCalled();
+    expect(f.bucket.head.mock.calls.map(([key]) => key)).toEqual(controlKeys);
     // The route, from where this location last left off; no body lookup.
     expect(lookups(f)).toEqual(["as-hints.internal", "as-routes.internal"]);
     f.meta.public = false;
@@ -119,7 +123,7 @@ describe("serving I/O budgets", () => {
     expect(css.headers.get("content-length")).toBe("6");
     expect(await css.text()).toBe("");
     expect((await f.request("/app.css", { "if-none-match": 'W/"fixture-etag"' }, "HEAD")).status).toBe(304);
-    expect(f.bucket.get.mock.calls.every(([key]) => key === "_sites/u/docs" || key === prefix + "_meta")).toBe(true);
+    expect(f.bucket.get).not.toHaveBeenCalled();
     await f.settle();
   });
 
@@ -146,8 +150,8 @@ describe("serving I/O budgets", () => {
     expect(res.status).toBe(200);
     await res.text();
     await f.settle();
-    expect(f.bucket.get.mock.calls.map(([key]) => key).sort()).toEqual([...controlKeys].sort());
-    expect(f.bucket.head).not.toHaveBeenCalled();
+    expect(f.bucket.get).not.toHaveBeenCalled();
+    expect(f.bucket.head.mock.calls.map(([key]) => key)).toEqual(controlKeys);
     expect(f.bucket.list).not.toHaveBeenCalled();
   });
 
@@ -168,31 +172,51 @@ describe("serving I/O budgets", () => {
     const html = await (await f.request()).text();
     expect(html).toContain("Home");
     expect(html).toContain('href="/next.md"');
-    expect(f.bucket.head).not.toHaveBeenCalled();
+    expect(f.bucket.head.mock.calls.map(([key]) => key)).toEqual(controlKeys);
     expect(f.bucket.list).not.toHaveBeenCalled();
     await f.settle();
   });
 
-  it("loads navigation while a Markdown page is still streaming from R2", async () => {
+  it("loads navigation alongside a cold Markdown page fetch and during evicted-body rebuilds", async () => {
     const f = fixture({ "guide.md": "# Guide", "next.md": "# Next" });
-    let source!: ReadableStreamDefaultController<Uint8Array>;
-    const readable = new ReadableStream<Uint8Array>({ start(controller) { source = controller; } });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => (release = resolve));
     const original = f.bucket.get.getMockImplementation()!;
     f.bucket.get.mockImplementation(async (key, opts) => {
-      const obj = await original(key, opts);
-      return key === prefix + "guide.md" && obj ? { ...obj, body: readable } : obj;
+      if (key === prefix + "guide.md") await gate;
+      return original(key, opts);
     });
     const serving = f.request("/guide.md");
     try {
+      // The doc index listing starts while guide.md is still in flight, not after.
       await vi.waitFor(() => expect(f.bucket.list).toHaveBeenCalledOnce());
     } finally {
-      source.enqueue(new TextEncoder().encode("# Guide"));
-      source.close();
+      release();
       await serving;
     }
     const html = await (await serving).text();
     expect(html).toContain('<h1 id="guide">');
     expect(html).toContain('href="/next.md"');
+    await f.settle();
+
+    // Evicting both the body and doc-index caches still overlaps the R2 GET and LIST.
+    f.cacheEntries.delete(cacheKeyPath("u", "docs", 1, { kind: "md", relPath: "guide.md" }, false));
+    f.cacheEntries.delete(`https://as-doc-index.internal/u/docs/g1/r${RENDER_VERSION}`);
+    vi.clearAllMocks();
+    let releaseRebuild!: () => void;
+    const rebuildGate = new Promise<void>(resolve => (releaseRebuild = resolve));
+    f.bucket.get.mockImplementation(async (key, opts) => {
+      if (key === prefix + "guide.md") await rebuildGate;
+      return original(key, opts);
+    });
+    const rebuilding = f.request("/guide.md");
+    try {
+      await vi.waitFor(() => expect(f.bucket.list).toHaveBeenCalledOnce());
+    } finally {
+      releaseRebuild();
+      await rebuilding;
+    }
+    expect(await (await rebuilding).text()).toContain('<h1 id="guide">');
     await f.settle();
   });
 
@@ -243,7 +267,8 @@ describe("serving I/O budgets", () => {
     expect(opened.map(o => o.cancelled)).toEqual([true]);
     // The record's answer is where the next request starts from: the second
     // one, with no key to offer, fetched nothing.
-    expect(f.bucket.get.mock.calls.map(([key]) => key)).toEqual(["_sites/u/docs", "_sites/u/docs"]);
+    expect(f.bucket.get).not.toHaveBeenCalled();
+    expect(f.bucket.head.mock.calls.map(([key]) => key)).toEqual(["_sites/u/docs", "_sites/u/docs"]);
   });
 
   it("checks rotated keys on warm routes without caching reader credentials", async () => {
@@ -285,7 +310,7 @@ describe("opening a share link", () => {
     expect(res.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
     expect(await res.text()).toContain("Home");
     await f.settle();
-    expect(f.bucket.get.mock.calls.filter(([key]) => key === "_sites/u/docs")).toHaveLength(1);
+    expect(f.bucket.head.mock.calls.filter(([key]) => key === "_sites/u/docs")).toHaveLength(1);
     for (const [url, cached] of f.cacheEntries) {
       expect(url).not.toContain("key");
       expect(cached.headers.get("set-cookie")).toBeNull();
@@ -443,7 +468,7 @@ describe("cold route lookups", () => {
     const g = fixture({ "notes.md": "# Notes" });
     expect((await g.request("/", undefined, "HEAD")).status).toBe(200);
     expect(reads(g)).toEqual([]);
-    expect(g.bucket.head.mock.calls.map(([key]) => key)).toEqual([prefix + "index.html"]);
+    expect(g.bucket.head.mock.calls.map(([key]) => key).filter(key => key.startsWith(prefix))).toEqual([prefix + "index.html"]);
     await g.settle();
   });
 
@@ -493,10 +518,10 @@ describe("work started while the record is read", () => {
   function holdRecord(f: ReturnType<typeof fixture>) {
     let release!: () => void;
     const gate = new Promise<void>(resolve => (release = resolve));
-    const original = f.bucket.get.getMockImplementation()!;
-    f.bucket.get.mockImplementation(async (key, opts) => {
+    const original = f.bucket.head.getMockImplementation()!;
+    f.bucket.head.mockImplementation(async (key) => {
       if (key === "_sites/u/docs") await gate;
-      return original(key, opts);
+      return original(key);
     });
     return release;
   }
@@ -555,6 +580,7 @@ describe("work started while the record is read", () => {
     expect(lookups(f)).toEqual(["as-hints.internal", "as-hints.internal"]);
     // …nor for a share that does not exist.
     const g = fixture({});
+    g.bucket.head.mockImplementation(async () => null);
     g.bucket.get.mockImplementation(async () => null);
     expect((await g.request("/", { cookie: "as_auth_docs=anything" })).status).toBe(404);
     await g.settle();
@@ -683,7 +709,8 @@ describe("static conditional cache requests", () => {
     expect(await res.text()).toBe(body ?? "");
     expect(res.headers.get("cache-control")).toBe("no-cache");
     expect(res.headers.get("x-robots-tag")).toContain("noindex");
-    expect(f.bucket.get.mock.calls.map(([key]) => key).sort()).toEqual([...controlKeys].sort());
+    expect(f.bucket.get).not.toHaveBeenCalled();
+    expect(f.bucket.head.mock.calls.map(([key]) => key)).toEqual(controlKeys);
   });
 
   it("stores length and modification time for native cache range/validator support", async () => {
@@ -726,6 +753,12 @@ describe("shares without a page of their own", () => {
     expect(single).toContain('<video class="preview" src="/demo.mp4"');
     expect(single).toContain('href="/demo.mp4?download"');
     await f.settle();
+
+    const img = fixture({ "shot.png": "png" });
+    const imgHtml = await (await img.request()).text();
+    expect(imgHtml).toContain('<link rel="preload" as="image" href="/shot.png">');
+    expect(imgHtml).toContain('<img class="preview" src="/shot.png" alt="" fetchpriority="high" decoding="async">');
+    await img.settle();
 
     const g = fixture({ "a b.csv": "1,2", "data/b.csv": "3,4", "late.bin": "x" });
     g.meta.pending = { "late.bin": { bytes: 1, expiresAt: 0 } };

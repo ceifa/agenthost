@@ -54,10 +54,6 @@ function main() {
   let leader = !coordinated;
   let claiming = false;
   let releaseLeader: (() => void) | null = null;
-  if (coordinated) {
-    try { channel = new BroadcastChannel("agenthost-live-v2"); }
-    catch { coordinated = false; leader = true; }
-  }
 
   function observe(next: string) {
     if (!/^g\d+-r\d+$/.test(next)) return;
@@ -68,11 +64,22 @@ function main() {
     const nextGen = Number(next.split("-")[0]!.slice(1));
     if (next !== version && nextGen >= currentGen) reload();
   }
-  if (channel) channel.onmessage = (event: MessageEvent) => {
-    if (typeof event.data?.version !== "string" || event.data.version.length > 80) return;
-    lastCheck = Date.now();
-    if (document.visibilityState === "visible") observe(event.data.version);
-  };
+
+  function connectChannel() {
+    if (!coordinated || channel) return;
+    try {
+      channel = new BroadcastChannel("agenthost-live-v2");
+      channel.onmessage = (event: MessageEvent) => {
+        if (typeof event.data?.version !== "string" || event.data.version.length > 80) return;
+        lastCheck = Date.now();
+        if (document.visibilityState === "visible") observe(event.data.version);
+      };
+    } catch {
+      coordinated = false;
+      leader = true;
+    }
+  }
+  connectChannel();
 
   function claimLeadership() {
     if (claiming || leader || document.visibilityState === "hidden") return;
@@ -198,9 +205,18 @@ function main() {
     }
   });
   addEventListener("focus", wake);
-  addEventListener("pagehide", () => { releaseLeader?.(); channel?.close(); });
+  addEventListener("pagehide", () => {
+    clearTimeout(timer);
+    timer = 0;
+    releaseLeader?.();
+    channel?.close();
+    channel = null;
+  });
   addEventListener("pageshow", (event: PageTransitionEvent) => {
-    if (event.persisted) location.reload();
+    if (!event.persisted) return;
+    connectChannel();
+    lastCheck = 0;
+    wake();
   });
 
   schedule(nextDelay());

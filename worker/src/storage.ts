@@ -48,10 +48,8 @@ export const RESERVED_FILE = (path: string) => path === "_gen";
 // version it read. (Records written before this have an empty body and all share
 // one etag; the first write stamps them.)
 async function getJson<T>(b: R2Bucket, key: string): Promise<T | null> {
-  const obj = await b.get(key);
-  if (!obj) return null;
-  await obj.body.cancel();
-  const json = obj.customMetadata?.json;
+  const obj = await b.head(key);
+  const json = obj?.customMetadata?.json;
   return json ? JSON.parse(json) as T : null;
 }
 
@@ -80,9 +78,7 @@ function metaVersion(obj: R2Object | null): MetaVersion {
 
 // getMeta, keeping the version so a later updateMeta can skip reading it again.
 export async function readMeta(b: R2Bucket, u: string, s: string): Promise<MetaVersion> {
-  const obj = await b.get(metaKey(u, s));
-  await obj?.body.cancel();
-  return metaVersion(obj);
+  return metaVersion(await b.head(metaKey(u, s)));
 }
 export const getUser = (b: R2Bucket, u: string) => getJson<UserRecord>(b, userKey(u));
 export const putUser = async (b: R2Bucket, u: string, rec: UserRecord): Promise<void> => { await putJson(b, userKey(u), rec); };

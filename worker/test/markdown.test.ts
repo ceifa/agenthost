@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import hljs from "highlight.js/lib/core";
 import { docHref, parseSummary, renderDoc, readMarkdownSource } from "../src/markdown";
+import { highlightCode, languageName } from "../src/highlight";
 import { RENDER_LIMITS } from "../src/config";
 
 const index = (files: string[], nav: ReturnType<typeof parseSummary> | null = null) => ({ files, nav });
@@ -248,5 +250,44 @@ Same heading twice.
   it("escapes the site id and the title it puts in <title>", () => {
     const html = renderDoc('ev"il', "a.md", "# <script>alert(1)</script>", index(["a.md"]));
     expect(html).toContain("<title>&lt;script&gt;alert(1)&lt;/script&gt; · ev&quot;il</title>");
+  });
+
+  it("wraps GFM tables server-side and hints image decoding and lazy loading", () => {
+    const md = "# Media\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n![First](/a.png)\n\n![Second](/b.png)\n";
+    const html = renderDoc("docs", "a.md", md, index(["a.md"]));
+    expect(html).toContain('<div class="scroll"><table>');
+    expect(html).toContain('<img src="/a.png" alt="First" decoding="async">');
+    expect(html).toContain('<img src="/b.png" alt="Second" loading="lazy" decoding="async">');
+  });
+
+  it("emits speculation rules prefetch only for multi-page docs and preloads mermaid when used", () => {
+    const solo = renderDoc("docs", "a.md", "# Solo", index(["a.md"]));
+    expect(solo).not.toContain('type="speculationrules"');
+    expect(solo).not.toContain('rel="modulepreload"');
+
+    const multi = renderDoc("docs", "a.md", "# Multi\n\n```mermaid\ngraph TD;\nA-->B;\n```", index(["a.md", "b.md"]));
+    expect(multi).toContain('<script type="speculationrules">');
+    expect(multi).toContain('.sidebar a, .pager a');
+    expect(multi).toContain('<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>');
+    expect(multi).toContain('<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs">');
+  });
+
+  it("resolves every curated highlight.js language and alias lazily and rejects prototype keys", async () => {
+    const curated = [
+      "bash", "c", "cpp", "csharp", "css", "diff", "dockerfile", "go", "graphql",
+      "ini", "java", "javascript", "json", "kotlin", "lua", "markdown", "nginx",
+      "php", "python", "ruby", "rust", "scss", "sql", "swift", "typescript", "xml", "yaml",
+    ];
+    for (const lang of curated) {
+      const { default: def } = await import(`highlight.js/lib/languages/${lang}`);
+      const aliases = [lang, ...(def(hljs).aliases ?? [])];
+      for (const alias of aliases) {
+        expect(languageName(alias), alias).toBeTruthy();
+        expect(languageName(alias.toUpperCase()), alias.toUpperCase()).toBe(languageName(alias));
+        expect(highlightCode("x", alias), alias).not.toBeNull();
+      }
+    }
+    expect(highlightCode("x", "constructor")).toBeNull();
+    expect(languageName("toString")).toBeNull();
   });
 });
