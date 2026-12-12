@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { handleSite, cacheKeyPath, warmShare } from "../src/serve";
 import { sha256Hex } from "../src/ids";
 import { CACHE_MAX_BYTES, RECORD_TTL_MS, RENDER_VERSION } from "../src/config";
+import { writeHint } from "../src/generation";
 import type { Env } from "../src/env";
 import type { SiteMeta } from "../src/storage";
 
@@ -60,7 +61,8 @@ function fixture(files: Record<string, string>, types: Record<string, string> = 
     on() { return this; }
     transform(response: Response) { return response; }
   });
-  const env = { SITES: bucket, APEX_HOST: "example.com" } as unknown as Env;
+  const limiter = { limit: vi.fn(async (_: { key: string }) => ({ success: true })) };
+  const env = { SITES: bucket, APEX_HOST: "example.com", ACCESS_LIMITER: limiter } as unknown as Env;
   const ctx = { waitUntil: (p: Promise<unknown>) => pending.push(p) } as unknown as ExecutionContext;
   const request = (path = "/", headers?: HeadersInit, method = "GET") =>
     handleSite(new Request("https://u-docs.example.com" + path, { headers, method }), env, ctx, "u", "docs", "u-docs.example.com");
@@ -79,7 +81,12 @@ function fixture(files: Record<string, string>, types: Record<string, string> = 
       cacheEntries.set(url, new Response(JSON.stringify({ ...hint, at: hint.at - ms }), res));
     }
   };
-  return { meta, objects, bucket, cache, cacheEntries, env, ctx, request, settle, warm, lapse };
+  // What this location would have kept after serving the share a while ago.
+  const seen = async () => {
+    await writeHint("u", "docs", meta as SiteMeta);
+    await lapse();
+  };
+  return { meta, objects, bucket, cache, cacheEntries, limiter, env, ctx, request, settle, warm, lapse, seen };
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -314,7 +321,7 @@ describe("serving I/O budgets", () => {
 });
 
 describe("opening a share link", () => {
-  const cookie = "as_auth_docs=key; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=31536000";
+  const cookie = "__Host-as_auth_docs=key; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=31536000";
   const locked = (files: Record<string, string>) => {
     const f = fixture(files);
     f.meta.public = false;
@@ -361,6 +368,71 @@ describe("opening a share link", () => {
     await f.settle();
   });
 
+  // Regression: a sibling share can set an as_auth_ cookie for the whole domain,
+  // which the browser sends ahead of the reader's own.
+  it("finds the reader's cookie behind one planted for the whole domain", async () => {
+    const f = locked({ "index.html": "<body>Home</body>" });
+    expect((await f.request("/", { cookie: "as_auth_docs=planted; __Host-as_auth_docs=key" })).status).toBe(200);
+    // One set before the __Host- name is still taken, wherever it sits.
+    expect((await f.request("/", { cookie: "as_auth_docs=planted; as_auth_docs=key" })).status).toBe(200);
+    await f.settle();
+  });
+
+  // Regression: the limiter was asked only after a wrong key, so the right one
+  // always got through, and it counted every owner's share of a name together.
+  it("asks the limiter before comparing a key, per owner and share", async () => {
+    const f = locked({ "index.html": "<body>Home</body>" });
+    f.limiter.limit.mockResolvedValue({ success: false });
+    const res = await f.request("/?k=key", { "cf-connecting-ip": "203.0.113.9" });
+    expect(res.status).toBe(429);
+    expect(res.headers.get("set-cookie")).toBeNull();
+    expect(f.limiter.limit.mock.calls).toEqual([[{ key: "203.0.113.9:u-docs" }]]);
+    // A reader whose cookie lets them in is not counted.
+    expect((await f.request("/?k=key", { cookie: "__Host-as_auth_docs=key" })).status).toBe(200);
+    expect(f.limiter.limit).toHaveBeenCalledOnce();
+    await f.settle();
+  });
+
+  // Regression: the reader's cookie rides same-site loads from any sibling
+  // share, which could then run or measure a private share's files.
+  it("keeps what a private share answers to its own origin", async () => {
+    const files = { "index.html": "<body>Home</body>", "app.css": "body{}", "404.html": "<body>Lost</body>" };
+    const f = locked(files);
+    const reader = { cookie: "__Host-as_auth_docs=key" };
+    const page = await f.request("/", reader);
+    const etag = page.headers.get("etag")!;
+    const answers = {
+      page,
+      file: await f.request("/app.css", reader),
+      "file HEAD": await f.request("/app.css", reader, "HEAD"),
+      "page 304": await f.request("/", { ...reader, "if-none-match": etag }),
+      "custom 404": await f.request("/missing", reader),
+      login: await f.request("/app.css?k=key"),
+      prompt: await f.request("/"),
+    };
+    for (const [name, res] of Object.entries(answers)) {
+      expect([name, res.headers.get("cross-origin-resource-policy"), res.headers.get("x-content-type-options")]).toEqual([name, "same-origin", "nosniff"]);
+      await res.text();
+    }
+    expect(answers.page.headers.get("content-security-policy")).toBe("frame-ancestors 'self'");
+    expect(answers["custom 404"].headers.get("content-security-policy")).toBe("frame-ancestors 'self'");
+    await f.settle();
+    for (const [url, cached] of f.cacheEntries) {
+      if (url.startsWith("https://as-cache.internal/")) expect(cached.headers.get("cross-origin-resource-policy")).toBeNull();
+    }
+
+    // A public share can still be embedded anywhere.
+    const g = fixture(files);
+    for (const path of ["/", "/app.css", "/missing"]) {
+      const res = await g.request(path);
+      expect(res.headers.get("cross-origin-resource-policy")).toBeNull();
+      expect(res.headers.get("x-content-type-options")).toBeNull();
+      expect(res.headers.get("content-security-policy")).toBeNull();
+      await res.text();
+    }
+    await g.settle();
+  });
+
   // Only a page can drop the key from its own URL.
   it.each<{ name: string; path: string; method?: string; location: string }>([
     { name: "a static file", path: "/app.css?k=key", location: "/app.css" },
@@ -368,6 +440,9 @@ describe("opening a share link", () => {
     { name: "raw Markdown", path: "/notes.md?raw&k=key", location: "/notes.md?raw=" },
     { name: "a HEAD", path: "/?k=key", method: "HEAD", location: "/" },
     { name: "a missing path", path: "/nope?k=key", location: "/nope" },
+    // Regression: a Location of //evil.com/x is another host to the browser.
+    { name: "a path that names another host", path: "//evil.com/x?k=key&download", location: "/evil.com/x?download=" },
+    { name: "a backslashed path that names another host", path: "/\\evil.com/x?k=key&download", location: "/evil.com/x?download=" },
   ])("still redirects $name", async ({ path, method, location }) => {
     const f = locked({ "index.html": "<body>Home</body>", "app.css": "body{}", "notes.md": "# Notes" });
     const res = await f.request(path, undefined, method);
@@ -559,13 +634,13 @@ describe("work started while the record is read", () => {
     { name: "an HTML page", files: { "index.html": "<body>Home</body>" }, path: "/?k=key", reads: ["README.md", "index.html"] },
     { name: "a Markdown home", files: { "README.md": "# Home" }, path: "/?k=key", reads: ["README.md", "index.html"] },
     { name: "an asset", files: { "app.css": "body{}" }, path: "/app.css", reads: ["app.css"] },
-  ])("reads $name from R2 alongside the record on a first visit with a key", async ({ files, path, reads }) => {
+  ])("reads $name from R2 alongside the record once this location has seen the share", async ({ files, path, reads }) => {
     const f = locked(files);
+    await f.seen();
     const release = holdRecord(f);
-    const serving = f.request(path, { cookie: path.includes("k=") ? "" : "as_auth_docs=key" });
+    const serving = f.request(path, { cookie: path.includes("k=") ? "" : "__Host-as_auth_docs=key" });
     // The content is on its way before the record has answered.
     await vi.waitFor(() => expect(contentReads(f).sort()).toEqual(reads));
-    expect(lookups(f)).toEqual(["as-hints.internal"]);
     release();
     const res = await serving;
     expect(res.status).toBe(200);
@@ -574,6 +649,18 @@ describe("work started while the record is read", () => {
     // Each file was read once, and the route is cached under the record's generation.
     expect(contentReads(f).sort()).toEqual(reads);
     expect(stored(f).some(url => url.startsWith("https://as-routes.internal/u/docs/g1/"))).toBe(true);
+  });
+
+  it("waits for the record on a first visit, key or not", async () => {
+    const f = locked({ "index.html": "<body>Home</body>" });
+    const release = holdRecord(f);
+    const serving = f.request("/?k=key");
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(contentReads(f)).toEqual([]);
+    expect(f.bucket.list).not.toHaveBeenCalled();
+    release();
+    expect((await serving).status).toBe(200);
+    await f.settle();
   });
 
   it("asks the caches alongside the record once this location knows the share", async () => {
@@ -608,15 +695,17 @@ describe("work started while the record is read", () => {
     expect(stored(g)).toEqual([]);
   });
 
-  it("lets go of what it read, and stores none of it, when the key is wrong", async () => {
+  it("lets go of what it read, and stores none of it, when the key was rotated meanwhile", async () => {
     const f = locked({ "index.html": "<body>Secret</body>", "README.md": "# Secret" });
+    await f.seen();
+    f.meta.accessKey = "rotated";
     const cancelled: string[] = [];
     const original = f.bucket.get.getMockImplementation()!;
     f.bucket.get.mockImplementation(async (key, opts) => {
       const obj = await original(key, opts);
       return obj && key.startsWith(prefix) ? { ...obj, body: new ReadableStream<Uint8Array>({ cancel() { cancelled.push(key.slice(prefix.length)); } }) } : obj;
     });
-    const res = await f.request("/", { cookie: "as_auth_docs=stale" });
+    const res = await f.request("/", { cookie: "__Host-as_auth_docs=key" });
     expect(res.status).toBe(401);
     expect(await res.text()).not.toContain("Secret");
     await f.settle();
@@ -654,8 +743,45 @@ describe("work started while the record is read", () => {
     await f.settle();
   });
 
+  // Regression: any ?k or cookie at all used to start the route's R2 reads (a
+  // LIST and GETs for "/") before the record had a say.
+  describe("costs only the record read for a credential that cannot pass", () => {
+    const offers = [
+      { name: "a junk key", path: "/?k=junk" },
+      { name: "a fake cookie", headers: { cookie: "__Host-as_auth_docs=junk" } },
+      { name: "a fake legacy cookie", headers: { cookie: "as_auth_docs=junk" } },
+    ];
+    const r2 = (f: ReturnType<typeof fixture>) => ({
+      heads: f.bucket.head.mock.calls.map(([key]) => key),
+      gets: f.bucket.get.mock.calls.length,
+      lists: f.bucket.list.mock.calls.length,
+    });
+    const onlyTheRecord = { heads: controlKeys, gets: 0, lists: 0 };
+
+    it.each(offers)("on a share that does not exist: $name", async ({ path = "/", headers }) => {
+      const f = fixture({ "index.html": "<body>Home</body>" });
+      f.bucket.head.mockImplementation(async () => null);
+      expect((await f.request(path, headers)).status).toBe(404);
+      await f.settle();
+      expect(r2(f)).toEqual(onlyTheRecord);
+    });
+
+    it.each(offers)("on a private share: $name", async ({ path = "/", headers }) => {
+      const f = locked({ "index.html": "<body>Secret</body>", "README.md": "# Secret" });
+      expect((await f.request(path, headers)).status).toBe(401);
+      await f.settle();
+      expect(r2(f)).toEqual(onlyTheRecord);
+      // …and once this location holds its record too.
+      vi.clearAllMocks();
+      expect((await f.request(path, headers)).status).toBe(401);
+      await f.settle();
+      expect(r2(f)).toEqual(onlyTheRecord);
+    });
+  });
+
   it("answers from the record alone when starting early fails", async () => {
     const f = locked({ "index.html": "<body>Home</body>" });
+    await f.seen();
     const original = f.bucket.get.getMockImplementation()!;
     let failed = false;
     f.bucket.get.mockImplementation(async (key, opts) => {

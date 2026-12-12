@@ -317,7 +317,7 @@ describe("changes committed while a publish is in flight", () => {
 
   it("keeps a takedown", async () => {
     const f = await slowPublish();
-    const res = await handleAdmin(new Request("https://admin.example.com/admin/api/takedown", {
+    const res = await handleAdmin(new Request("http://localhost/admin/api/takedown", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ username: "alice", siteId: "docs" }),
     }), f.env);
     expect(res.status).toBe(200);

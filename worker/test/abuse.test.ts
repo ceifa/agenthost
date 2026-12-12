@@ -27,7 +27,7 @@ async function fixture() {
     method, body, headers: { authorization: `Bearer ${user}.owner`, ...(body ? { "content-length": String((body as string).length) } : {}) },
     ...({ duplex: "half" } as object),
   }), f.env);
-  const admin = (path: string, body: unknown) => handleAdmin(new Request(`https://admin.example.com/admin/api/${path}`, {
+  const admin = (path: string, body: unknown) => handleAdmin(new Request(`http://localhost/admin/api/${path}`, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   }), f.env);
   vi.stubGlobal("FixedLengthStream", class extends TransformStream<Uint8Array> { constructor(_length: number) { super(); } });
@@ -150,7 +150,7 @@ describe("a suspension", () => {
   it("is listed on the account, and refuses bad input", async () => {
     const f = await fixture();
     await f.admin("suspend", { username: "mallory" });
-    const list = await (await handleAdmin(new Request("https://admin.example.com/admin/api/users"), f.env)).json<{ users: { username: string; suspended: boolean }[] }>();
+    const list = await (await handleAdmin(new Request("http://localhost/admin/api/users"), f.env)).json<{ users: { username: string; suspended: boolean }[] }>();
     expect(Object.fromEntries(list.users.map(u => [u.username, u.suspended]))).toEqual({ alice: false, mallory: true });
     expect((await f.admin("suspend", { username: "nobody" })).status).toBe(404);
     expect((await f.admin("suspend", { username: "alice", suspended: "yes" })).status).toBe(400);
@@ -160,7 +160,7 @@ describe("a suspension", () => {
 
 describe("the abuse contact", () => {
   const limiter = { limit: async () => ({ success: true }) };
-  const gate = { accessKey: "realkey", label: "docs", cookieName: "as_auth_docs", limiterKey: "docs" };
+  const gate = { accessKey: "realkey", label: "docs", cookieNames: ["__Host-as_auth_docs"], limiterKey: "alice-docs" };
   const prompt = async (env: Partial<Env>) => {
     const res = await checkAccessKey(new Request("https://alice-docs.example.com/"), { APEX_HOST: "example.com", ACCESS_LIMITER: limiter, ...env } as Env, gate);
     return (res as Response).text();

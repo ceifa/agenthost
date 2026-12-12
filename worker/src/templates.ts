@@ -321,7 +321,8 @@ pre,:not(pre)>code{background:0}
 }
 `);
 
-const MERMAID_URL = "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+// An exact version: a published one never changes, so no later release reaches these pages unreviewed.
+const MERMAID_URL = "https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.esm.min.mjs";
 const MERMAID_HEAD = `<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin><link rel="modulepreload" href="${MERMAID_URL}">`;
 // Prefetch sibling doc pages on hover/pointerdown: Chromium's speculation rules
 // cache serves them even with Cache-Control: private, no-cache.

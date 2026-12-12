@@ -5,7 +5,7 @@
 
 import { Hono } from "hono";
 import type { Env } from "./env";
-import { verifyAdmin, type AppContext } from "./auth";
+import { isLocalDev, verifyAdmin, type AppContext } from "./auth";
 import {
   listAll,
   listUsersPage,
@@ -36,7 +36,7 @@ const api = new Hono<{ Bindings: Env }>();
 // its Origin, and a JSON content type that no form can send and that makes any
 // other origin's fetch preflight, which Access refuses.
 export function isOwnWrite(req: Request, env: Env): boolean {
-  if (env.DEV_MODE === "1") return true; // the dev SPA runs on another port
+  if (isLocalDev(req, env)) return true; // the dev SPA runs on another port
   const json = (req.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase() === "application/json";
   return json && req.headers.get("origin") === `https://admin.${env.APEX_HOST.toLowerCase()}`;
 }

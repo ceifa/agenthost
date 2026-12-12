@@ -69,3 +69,16 @@ describe("apex canonical URLs", () => {
     expect(apexApp.fetch).not.toHaveBeenCalled();
   });
 });
+
+// Regression: DEV_MODE skipped Access and honored ?__host= on any host, so a
+// value that reached production opened the admin to anyone.
+describe("DEV_MODE", () => {
+  const devEnv = { ...env, DEV_MODE: "1" };
+
+  it("does nothing on a request that is not addressed to this machine", async () => {
+    await worker.fetch(new Request("https://agenthost.page/admin/api/users?__host=admin.agenthost.page"), devEnv, ctx);
+    expect(apexApp.fetch).toHaveBeenCalledOnce();
+    expect((await worker.fetch(new Request("https://admin.agenthost.page/admin/api/users"), devEnv, ctx)).status).toBe(403);
+    expect((await worker.fetch(new Request("http://agenthost.page/"), devEnv, ctx)).status).toBe(308);
+  });
+});

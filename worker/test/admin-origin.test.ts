@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { handleAdmin } from "../src/admin";
+import { handleAdmin, isOwnWrite } from "../src/admin";
 import { testBucket } from "./test-bucket";
 
 // The Access JWT is taken as valid here: these tests are about what a request
@@ -54,6 +54,13 @@ describe("admin writes", () => {
     const res = await f.send("takedown", { username: "mallory", siteId: "phish", tombstone: false }, { origin: "https://mallory-phish.example.com", "content-type": "text/plain" });
     expect(res.status).toBe(403);
     expect(JSON.parse(f.records.get("_sites/mallory/phish")!.customMetadata!.json!).tombstone).toBe(true);
+  });
+
+  it("does not let DEV_MODE skip the check anywhere but locally", () => {
+    const f = fixture();
+    const dev = { ...f.env, DEV_MODE: "1" };
+    expect(isOwnWrite(new Request(`${ADMIN}/admin/api/plan`, { method: "POST" }), dev)).toBe(false);
+    expect(isOwnWrite(new Request("http://localhost:8787/admin/api/plan", { method: "POST" }), dev)).toBe(true);
   });
 
   it("accepts a charset on the JSON type", async () => {
