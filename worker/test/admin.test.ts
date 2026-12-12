@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { handleAdmin } from "../src/admin";
+import { getUser } from "../src/storage";
 import { testBucket } from "./test-bucket";
 
 const user = { tokenHash: "x", plan: "free", createdAt: 0 };
@@ -89,5 +90,39 @@ describe("admin page loading", () => {
 
     const revalidated = await handleAdmin(new Request("https://admin.example.com/", { headers: { "if-none-match": '"v1"' } }), env);
     expect(revalidated.status).toBe(304);
+  });
+});
+
+describe("rename", () => {
+  it("stops the old name publishing before it copies the account", async () => {
+    const f = fixture();
+    f.json("_sites/alice/docs", { generation: 1 });
+    let suspendedDuringCopy: boolean | undefined;
+    const get = f.get.getMockImplementation()!;
+    f.get.mockImplementation(async (key: string) => {
+      suspendedDuringCopy ??= (await getUser(f.bucket, "alice"))?.suspended;
+      return get(key);
+    });
+    expect((await f.post("rename", JSON.stringify({ from: "alice", to: "bob" }))).status).toBe(200);
+    expect(suspendedDuringCopy).toBe(true);
+    expect(await getUser(f.bucket, "bob")).toEqual(user);
+    expect(f.records.has("_users/alice")).toBe(false);
+  });
+
+  it("does not overwrite an account that takes the name after it was checked", async () => {
+    const f = fixture();
+    f.json("_users/bob", { ...user, tokenHash: "bob" });
+    const head = f.head.getMockImplementation()!;
+    let first = true;
+    f.head.mockImplementation(async (key: string) => {
+      if (key === "_users/bob" && first) {
+        first = false;
+        return null;
+      }
+      return head(key);
+    });
+    expect((await f.post("rename", JSON.stringify({ from: "alice", to: "bob" }))).status).toBe(409);
+    expect((await getUser(f.bucket, "bob"))!.tokenHash).toBe("bob");
+    expect(await getUser(f.bucket, "alice")).toEqual(user);
   });
 });
