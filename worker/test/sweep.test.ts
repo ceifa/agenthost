@@ -68,6 +68,54 @@ describe("retention sweep at scale", () => {
   });
 });
 
+describe("retention sweep and taken-down shares", () => {
+  // Regression: the sweep deleted a taken-down record like any other, and the
+  // owner's next PUT to the id brought the address back.
+  it("empties a taken-down share past retention but keeps its record and account", async () => {
+    const f = testBucket();
+    const now = 100 * DAY;
+    f.json("_users/mallory", user);
+    f.json("_sites/mallory/phish", { ...meta, tombstone: true, pending: { "x.bin": { bytes: 5, expiresAt: now + DAY } } });
+    f.records.set("sites/mallory/phish/index.html", { body: "x" });
+    f.records.set("_visits/mallory/phish", { body: "", uploaded: new Date(0) });
+    await runRetentionSweep(f.env, now);
+    expect(keys(f, "sites/")).toEqual([]);
+    expect(keys(f, "_visits/")).toEqual([]);
+    expect(keys(f, "_users/")).toEqual(["_users/mallory"]);
+    const record = JSON.parse(f.records.get("_sites/mallory/phish")!.customMetadata!.json!);
+    expect(record).toMatchObject({ tombstone: true, bytes: 0, fileCount: 0 });
+    expect(record.pending).toBeUndefined();
+    // Once emptied, later runs leave it as it is.
+    f.put.mockClear();
+    await runRetentionSweep(f.env, now + DAY);
+    expect(f.put).not.toHaveBeenCalled();
+  });
+});
+
+describe("retention sweep failures", () => {
+  // Regression: one share's failed write threw out of the run, so every account
+  // sorted after it went unswept, night after night.
+  it("counts a share that fails and carries on with the rest", async () => {
+    const f = testBucket();
+    const now = 100 * DAY;
+    for (const name of ["a", "b"]) f.json(`_users/${name}`, user);
+    f.json("_sites/a/busy", { ...meta, lastDeployAt: now, pending: { "x.bin": { bytes: 5, expiresAt: 0 } } });
+    share(f, "a", "stuck");
+    share(f, "b", "old");
+    const put = f.put.getMockImplementation()!;
+    f.put.mockImplementation((key, ...rest) => key === "_sites/a/busy" ? Promise.reject(new Error("429")) : put(key, ...rest));
+    const del = f.del.getMockImplementation()!;
+    f.del.mockImplementation(keys => [keys].flat().includes("_sites/a/stuck") ? Promise.reject(new Error("R2 unavailable")) : del(keys));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const result = await runRetentionSweep(f.env, now);
+    error.mockRestore();
+    expect(result).toMatchObject({ errors: 2, complete: true });
+    expect(keys(f, "_sites/")).toEqual(["_sites/a/busy", "_sites/a/stuck"]);
+    // An account whose shares could not all be handled is not judged empty.
+    expect(keys(f, "_users/")).toEqual(["_users/a"]);
+  });
+});
+
 describe("files no share record points at", () => {
   const old = new Date(0);
   const now = 2 * DAY;

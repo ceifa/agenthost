@@ -21,6 +21,10 @@ export const MAX_FILES = 1000;
 export const MAX_FILE_BYTES = 5 * GB;
 // A single-file body without Content-Length has to be buffered to learn its size.
 export const MAX_BUFFERED_BYTES = 32 * MB;
+// R2 caps an object's custom metadata, where a share record lives, at 8 KiB.
+// Upload reservations stop growing a record here, which leaves room for the
+// writes that only add to it: a takedown, the sweep.
+export const MAX_RECORD_BYTES = 6 * 1024;
 
 // Past UPLOAD_EXPIRY_MS the sweep deletes a reservation and whatever landed at its path.
 export const UPLOAD_URL_TTL_SECONDS = 15 * 60;
