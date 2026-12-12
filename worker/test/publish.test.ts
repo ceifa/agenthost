@@ -371,13 +371,15 @@ describe("a publish that fails after writing files", () => {
     expect(files(f)).toEqual([]);
   });
 
-  it("keeps the files of a share that already exists", async () => {
+  // Regression: files a failed publish added to an existing share stayed, with
+  // no record counting them, so the quota could be passed one failure at a time.
+  it("keeps a share that already exists as it was, counting what it overwrote", async () => {
     const f = await fixture();
     f.json("_sites/alice/docs", { generation: 1, public: false, accessKey: "key", bytes: 2, fileCount: 1, createdAt: 0, lastDeployAt: 0 });
     f.records.set("sites/alice/docs/index.html", { body: "hi" });
     expect((await f.request(broken())).status).toBe(400);
-    expect(files(f)).toContain("sites/alice/docs/index.html");
-    expect((await getMeta(f.bucket, "alice", "docs"))!.generation).toBe(1);
+    expect(files(f)).toEqual(["sites/alice/docs/index.html"]);
+    expect(await getMeta(f.bucket, "alice", "docs")).toMatchObject({ generation: 1, bytes: 5, fileCount: 1 });
   });
 
   it("keeps the files if the share came to exist while it was failing", async () => {

@@ -105,11 +105,11 @@ app.delete("/shares/:id/files/*", async (c) => {
   const object = path && !meta.pending?.[path] ? await c.env.SITES.head(siteFileKey(owner.username, id, path)) : null;
   if (!object) return c.json({ error: "file not found" }, 404);
   await c.env.SITES.delete(object.key);
-  // Recounted from a listing: two deletes of one file must not both subtract it.
-  const listed = await listAll(c.env.SITES, sitePrefix(owner.username, id));
-  const next = await updateMeta(c.env.SITES, owner.username, id, current => {
+  // Recounted from a listing taken for each attempt: two deletes of one file
+  // must not both subtract it, and a write committed meanwhile must count.
+  const next = await updateMeta(c.env.SITES, owner.username, id, async current => {
     if (!current) return null;
-    const files = committedFiles(listed, owner.username, id, current);
+    const files = committedFiles(await listAll(c.env.SITES, sitePrefix(owner.username, id)), owner.username, id, current);
     return {
       ...current,
       generation: current.generation + 1,

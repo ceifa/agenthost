@@ -327,15 +327,25 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
     return userStored;
   };
 
-  // A publish that fails has already written files. Under a share record they
-  // belong to a share and the next publish reconciles them. Without one nothing
-  // points at them and no quota counts them, so they go now, and so does the
-  // account minted for them. (A request cut off before it gets here leaves
+  // A publish that fails has already written files, which no quota counts. Under
+  // a share record, the new ones go and the record is recounted for the ones it
+  // overwrote. Without one nothing points at them, so they go now, and so does
+  // the account minted for them. (A request cut off before it gets here leaves
   // both to the sweep.)
   const discardWritten = async () => {
-    if (existingMeta || (!writtenKeys.size && !userStored)) return;
+    if (!writtenKeys.size && !userStored) return;
     try {
       await gate.settle();
+      if (existingMeta) {
+        const added = [...writtenKeys].filter(k => !existing.has(k));
+        if (added.length) await deleteKeys(env.SITES, added);
+        await updateMeta(env.SITES, username, siteId, async current => {
+          if (!current) return null;
+          const files = committedFiles(await listAll(env.SITES, sitePrefix(username, siteId)), username, siteId, current);
+          return { ...current, bytes: files.reduce((n, o) => n + o.size, 0), fileCount: files.length };
+        });
+        return;
+      }
       // Unless the share came to exist meanwhile: then the files are its own.
       if (await getMeta(env.SITES, username, siteId)) return;
       if (writtenKeys.size) await deleteKeys(env.SITES, [...writtenKeys]);
