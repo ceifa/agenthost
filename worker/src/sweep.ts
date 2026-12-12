@@ -13,7 +13,7 @@
 
 import type { Env } from "./env";
 import { LIMITS, ORPHAN_GRACE_MS, SWEEP } from "./config";
-import { allFiles, allSiteRecords, allVisits, deleteKeys, deleteSite, listUsersPage, objectPages, paginate, siteFileKey, sitePrefix, updateMeta, userKey, visitKey, type SiteMeta } from "./storage";
+import { allFiles, allSiteRecords, allVisits, countShare, deleteKeys, deleteSite, listUsersPage, objectPages, paginate, siteFileKey, sitePrefix, updateMeta, userKey, visitKey, type SiteMeta } from "./storage";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // Long enough that an account mid-first-publish is never mistaken for an empty one.
@@ -87,10 +87,12 @@ async function emptyTakenDown(bucket: R2Bucket, username: string, siteId: string
     await deleteKeys(bucket, page.objects.map(o => o.key));
   }
   await bucket.delete(visitKey(username, siteId));
-  await updateMeta(bucket, username, siteId, current => {
+  // Recounted, not zeroed: a publish that landed after the listing above keeps
+  // its files counted, and a later run empties them.
+  await updateMeta(bucket, username, siteId, async current => {
     if (!current) return null;
     const { pending: _, ...rest } = current;
-    return { ...rest, bytes: 0, fileCount: 0 };
+    return { ...rest, ...(await countShare(bucket, username, siteId, rest)) };
   });
 }
 

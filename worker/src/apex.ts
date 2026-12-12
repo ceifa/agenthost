@@ -6,7 +6,7 @@ import { Hono } from "hono";
 import type { Env } from "./env";
 import { handlePublish, routeFilePath, safePath } from "./publish";
 import { ownedShare, readJson, requireOwner, type AppContext } from "./auth";
-import { committedFiles, deleteSite, listAll, listSitesPage, siteFileKey, sitePrefix, updateMeta, updateUser, RecordBusyError, type SiteMeta } from "./storage";
+import { countShare, deleteSite, listSitesPage, siteFileKey, updateMeta, updateUser, RecordBusyError, type SiteMeta } from "./storage";
 import { generateAccessKey, metaUrl, siteHost } from "./ids";
 import { llmsTxt } from "./llms";
 import { skillFile } from "./skill";
@@ -107,16 +107,11 @@ app.delete("/shares/:id/files/*", async (c) => {
   await c.env.SITES.delete(object.key);
   // Recounted from a listing taken for each attempt: two deletes of one file
   // must not both subtract it, and a write committed meanwhile must count.
-  const next = await updateMeta(c.env.SITES, owner.username, id, async current => {
-    if (!current) return null;
-    const files = committedFiles(await listAll(c.env.SITES, sitePrefix(owner.username, id)), owner.username, id, current);
-    return {
-      ...current,
-      generation: current.generation + 1,
-      lastDeployAt: Date.now(),
-      bytes: files.reduce((n, o) => n + o.size, 0),
-      fileCount: files.length,
-    };
+  const next = await updateMeta(c.env.SITES, owner.username, id, async current => current && {
+    ...current,
+    generation: current.generation + 1,
+    lastDeployAt: Date.now(),
+    ...(await countShare(c.env.SITES, owner.username, id, current)),
   });
   if (!next) return c.json({ error: "share not found" }, 404);
   return c.json(describe(c, owner.username, id, next));

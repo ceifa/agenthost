@@ -29,6 +29,7 @@ import {
   userUsage,
   listAll,
   committedFiles,
+  countShare,
   siteFileKey,
   sitePrefix,
   userKey,
@@ -332,6 +333,7 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
   // overwrote. Without one nothing points at them, so they go now, and so does
   // the account minted for them. (A request cut off before it gets here leaves
   // both to the sweep.)
+  const recount = async (current: SiteMeta | null) => current && { ...current, ...(await countShare(env.SITES, username, siteId, current)) };
   const discardWritten = async () => {
     if (!writtenKeys.size && !userStored) return;
     try {
@@ -339,15 +341,15 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
       if (existingMeta) {
         const added = [...writtenKeys].filter(k => !existing.has(k));
         if (added.length) await deleteKeys(env.SITES, added);
-        await updateMeta(env.SITES, username, siteId, async current => {
-          if (!current) return null;
-          const files = committedFiles(await listAll(env.SITES, sitePrefix(username, siteId)), username, siteId, current);
-          return { ...current, bytes: files.reduce((n, o) => n + o.size, 0), fileCount: files.length };
-        });
+        await updateMeta(env.SITES, username, siteId, recount);
         return;
       }
-      // Unless the share came to exist meanwhile: then the files are its own.
-      if (await getMeta(env.SITES, username, siteId)) return;
+      // Unless the share came to exist meanwhile: then the files are its own,
+      // and its record is recounted so they are not stored uncounted.
+      if (await getMeta(env.SITES, username, siteId)) {
+        await updateMeta(env.SITES, username, siteId, recount);
+        return;
+      }
       if (writtenKeys.size) await deleteKeys(env.SITES, [...writtenKeys]);
       if (userStored) {
         await userStored.catch(() => {});
@@ -481,14 +483,16 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
   // read. Mint an access key only on a share's first publish; redeploys keep
   // the key and visibility so share links keep working.
   const now = Date.now();
-  const meta = (await updateMeta(env.SITES, username, siteId, (current): SiteMeta => ({
+  // Totals come from the listing taken before the stream. When the record moved
+  // since (an upload completed, another publish committed), they are counted
+  // again from R2, or the files that landed meanwhile would go uncounted.
+  const meta = (await updateMeta(env.SITES, username, siteId, async (current): Promise<SiteMeta> => ({
     ...current,
     ...(current?.accessKey || current?.keyHash ? {} : { accessKey: generateAccessKey() }),
     generation: (current?.generation ?? 0) + 1,
     createdAt: current?.createdAt ?? now,
     lastDeployAt: now,
-    bytes: totalBytes,
-    fileCount,
+    ...(current && current !== existingMeta ? await countShare(env.SITES, username, siteId, current) : { bytes: totalBytes, fileCount }),
     public: current?.public ?? false,
   }), seen))!;
 

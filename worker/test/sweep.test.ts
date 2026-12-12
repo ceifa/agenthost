@@ -92,6 +92,26 @@ describe("retention sweep and taken-down shares", () => {
   });
 });
 
+describe("retention sweep of a taken-down share", () => {
+  // Regression: the record was zeroed after the files were listed, so a file
+  // published in between stayed stored with nothing counting it.
+  it("counts a file that lands while the share is emptied", async () => {
+    const f = testBucket();
+    const now = 100 * DAY;
+    f.json("_users/mallory", user);
+    f.json("_sites/mallory/phish", { ...meta, tombstone: true });
+    f.records.set("sites/mallory/phish/index.html", { body: "x" });
+    const del = f.del.getMockImplementation()!;
+    f.del.mockImplementation(async key => {
+      await del(key);
+      if ([key].flat().includes("sites/mallory/phish/index.html")) f.records.set("sites/mallory/phish/late.html", { body: "late" });
+    });
+    await runRetentionSweep(f.env, now);
+    const record = JSON.parse(f.records.get("_sites/mallory/phish")!.customMetadata!.json!);
+    expect(record).toMatchObject({ tombstone: true, bytes: 4, fileCount: 1 });
+  });
+});
+
 describe("retention sweep failures", () => {
   // Regression: one share's failed write threw out of the run, so every account
   // sorted after it went unswept, night after night.

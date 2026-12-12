@@ -250,6 +250,26 @@ Same heading twice.
     expect(html).toMatch(/<title>a {100000}b · docs<\/title>/);
   });
 
+  // Regression: marked recurses once per container level with no limit. Deep
+  // blockquotes overflowed the stack (a 500 on every view) and deep lists took
+  // seconds to render.
+  it.each([
+    ["a blockquote", ">".repeat(5000) + " deep"],
+    ["a list", Array.from({ length: 500 }, (_, i) => "  ".repeat(i) + "- deep").join("\n")],
+  ])("shows the source of %s nested past the limit", (_, source) => {
+    const started = performance.now();
+    const html = renderDoc("docs", "a.md", source, index(["a.md"]));
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(html).toContain("This document nests too deeply to render.");
+  });
+
+  it("renders ordinary nesting as it is", () => {
+    const html = renderDoc("docs", "a.md", "> - a\n>   - b\n>     - c\n>       > d\n\n        code\n", index(["a.md"]));
+    expect(html).not.toContain("nests too deeply");
+    expect(html.match(/<ul>/g)).toHaveLength(3);
+    expect(html.match(/<blockquote>/g)).toHaveLength(2);
+  });
+
   it("leaves a leading thematic break alone when it isn't front matter", () => {
     const html = renderDoc("docs", "a.md", "---\n\nIntro\n\n---\n\nMore\n", index(["a.md"]));
     expect(html.match(/<hr>/g)).toHaveLength(2);

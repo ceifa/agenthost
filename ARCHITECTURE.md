@@ -126,8 +126,9 @@ The share record is the per-share bookkeeping the **retention sweep** and **per-
 read (§9). User usage is *derived* by summing each share's `bytes` plus its `pending` upload
 reservations — there is no mutable
 usage counter (we have no Durable Object for atomic increments, so summing the source of
-truth avoids a race). The price: publishes and upload reservations to *different* shares
-of one account each check against a snapshot of the others, so N of them at once can store
+truth avoids a race). The price: publishes and upload reservations of one account, to
+different shares or to the same one, each check against a snapshot of the others, so N of
+them at once can store
 up to N times what is left of the quota, and nothing takes it back. Accepted: the per-caller
 rate limits bound N, R2 storage is cheap, and an account-wide counter would put a
 contended conditional write on every publish.
@@ -587,7 +588,9 @@ limited to 2,048 characters per block and 4,096 across a document. Larger blocks
 escaped, copyable code. Documents over 262,144 characters display escaped source in the
 shell with a bounded preview and a link to the complete raw source. R2 bodies stop being
 read once the preview limit is reached; oversized SUMMARY files fall back to filename
-navigation. These are deliberate
+navigation. The Markdown parser recurses once per blockquote or list level with no limit of
+its own, so a document nested more than about 40 levels deep, or one the parser fails on,
+shows its escaped source the same way instead of rendering. These are deliberate
 CPU/latency tradeoffs and leave uploaded files and `?raw` downloads intact.
 
 ## 6.6 Control-plane isolation

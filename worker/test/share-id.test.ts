@@ -24,6 +24,14 @@ describe("share ids", () => {
     expect(sanitizeSiteId(raw)).toBeNull();
   });
 
+  // Regression: the dash trim ran on the raw id before the length cap and
+  // backtracked over a long run of dashes, quadratic in the URL segment.
+  it("refuses an id far past the cap before trimming it", () => {
+    const started = performance.now();
+    expect(sanitizeSiteId("a" + "-".repeat(16_000) + "b")).toBeNull();
+    expect(performance.now() - started).toBeLessThan(100);
+  });
+
   it("publishes a dotted id under its hyphenated name and says so", async () => {
     const f = testBucket();
     f.json("_users/alice", { tokenHash: await sha256Hex("owner"), plan: "free", createdAt: 0 });

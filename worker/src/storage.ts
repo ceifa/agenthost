@@ -255,6 +255,14 @@ export function committedFiles(objects: R2Object[], username: string, siteId: st
   return objects.filter(o => !pending.has(o.key));
 }
 
+// What a share holds now, from a fresh listing. Called inside updateMeta, so
+// each attempt counts against the record it writes: a write committed between
+// an earlier read and this one is counted, and none is counted twice.
+export async function countShare(b: R2Bucket, username: string, siteId: string, meta: SiteMeta): Promise<{ bytes: number; fileCount: number }> {
+  const files = committedFiles(await listAll(b, sitePrefix(username, siteId)), username, siteId, meta);
+  return { bytes: files.reduce((n, o) => n + o.size, 0), fileCount: files.length };
+}
+
 // Stored bytes plus uploads still reserved.
 export function shareUsage(meta: SiteMeta): number {
   let total = meta.bytes ?? 0;

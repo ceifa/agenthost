@@ -387,13 +387,34 @@ describe("a publish that fails after writing files", () => {
     const originalDelete = f.del.getMockImplementation()!;
     f.head.mockImplementation(async (key: string) => {
       // Another request commits the share between this one's first look and its cleanup.
-      if (key === "_sites/alice/docs" && f.put.mock.calls.length) f.json("_sites/alice/docs", { generation: 1, bytes: 1, fileCount: 1 });
+      if (key === "_sites/alice/docs" && f.put.mock.calls.length && !f.records.has(key)) f.json("_sites/alice/docs", { generation: 1, bytes: 1, fileCount: 1 });
       const value = f.records.get(key);
       return value ? { customMetadata: value.customMetadata, etag: `etag:${value.body}` } as never : null;
     });
     expect((await f.request(broken())).status).toBe(400);
     expect(files(f)).toContain("sites/alice/docs/big.bin");
+    // Regression: they stayed with the other request's count of 1 byte.
+    const stored = files(f).reduce((n, k) => n + f.records.get(k)!.body.length, 0);
+    expect(await getMeta(f.bucket, "alice", "docs")).toMatchObject({ bytes: stored, fileCount: files(f).length });
     f.del.mockImplementation(originalDelete);
+  });
+});
+
+describe("publish commit", () => {
+  // Regression: the commit wrote totals from the listing taken before the body
+  // streamed, so a file another request committed meanwhile went uncounted.
+  it("counts a file committed by another request while the body streamed", async () => {
+    const f = await fixture();
+    const put = f.put.getMockImplementation()!;
+    f.put.mockImplementation(async (key, body, opts) => {
+      if (key === "sites/alice/docs/index.html" && !f.records.has("_sites/alice/docs")) {
+        f.records.set("sites/alice/docs/late.md", { body: "12345" });
+        f.json("_sites/alice/docs", { generation: 1, public: false, accessKey: "key", bytes: 5, fileCount: 1, createdAt: 0, lastDeployAt: 0 });
+      }
+      return put(key, body, opts);
+    });
+    expect((await f.request(tar([{ name: "index.html", body: "<p>hi" }]))).status).toBe(200);
+    expect(await getMeta(f.bucket, "alice", "docs")).toMatchObject({ generation: 2, bytes: 10, fileCount: 2, accessKey: "key" });
   });
 });
 

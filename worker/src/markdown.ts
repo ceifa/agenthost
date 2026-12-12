@@ -264,6 +264,27 @@ export async function readMarkdownSource(obj: R2ObjectBody): Promise<string> {
   } finally { reader.releaseLock(); }
 }
 
+// marked walks each container level (blockquote, list item) by copying what is
+// left of it and recursing, with no depth limit, so a document of deep nesting
+// costs time per level and can overflow the stack. A line's leading markers and
+// indentation give an upper bound on its depth; past this one the page shows its
+// source. Real documents stay far below it.
+const MAX_NESTING = 40;
+function tooDeep(body: string): boolean {
+  for (const [prefix] of body.matchAll(/^(?:[ \t>]|(?:[*+-]|\d{1,9}[.)])(?=[ \t]))+/gm)) {
+    let depth = 0;
+    let indent = 0;
+    for (const ch of prefix) {
+      if (ch === " ") indent++;
+      else if (ch === "\t") indent += 4;
+      else if (ch === ">" || ch === "*" || ch === "+" || ch === "-" || ch === "." || ch === ")") depth++;
+    }
+    // Indentation alone is a code block or a continuation, not a new level.
+    if (depth && depth + (indent >> 1) > MAX_NESTING) return true;
+  }
+  return false;
+}
+
 // Pure part of the render, so it can be exercised without R2.
 export function renderDoc(siteId: string, mdPath: string, source: string, index: DocIndex): string {
   const headings: Heading[] = [];
@@ -274,9 +295,17 @@ export function renderDoc(siteId: string, mdPath: string, source: string, index:
   // A front-matter title with no H1 of its own becomes the page heading, the way
   // static site generators show it.
   const body = front.title && !h1 ? `# ${front.title}\n\n${front.body}` : front.body;
-  const contentHtml = oversized
-    ? `<p>Preview of a large document. <a href="${esc(docHref(mdPath))}?raw">Open the complete source</a>.</p><pre>${esc(source)}</pre>`
-    : createParser(headings).parse(body, { async: false });
+  const preview = (why: string) =>
+    `<p>${why} <a href="${esc(docHref(mdPath))}?raw">Open the complete source</a>.</p><pre>${esc(source)}</pre>`;
+  let contentHtml: string;
+  if (oversized) contentHtml = preview("Preview of a large document.");
+  else if (tooDeep(body)) contentHtml = preview("This document nests too deeply to render.");
+  else {
+    try { contentHtml = createParser(headings).parse(body, { async: false }); }
+    // marked recurses once per nesting level, so a level the scan above missed
+    // can still overflow the stack: the page then shows its source instead of a 500.
+    catch { headings.length = 0; contentHtml = preview("This document could not be rendered."); }
+  }
   const entries = navEntries(index.files, index.nav);
 
   const title = front.title ?? (h1 ? h1[1]!.trim() : titleFromPath(mdPath));
