@@ -154,10 +154,12 @@ entries — globally, with no purge API. See §6.
 **Compact, directly listable metadata.** Small control records (shares and users)
 store their JSON once in R2 `customMetadata.json`; the body is only a version stamp (below).
 `R2.list({ include: ["customMetadata"] })` returns these records without per-object GETs.
-Every record must fit R2's metadata limit; the free-form fields are the email (≤ 254
-characters) and pending upload paths (≤ 512 characters, at most one per file a share
-may hold). The same PUT maintains the object and its index; there is no
-second index object or paid database.
+Every record must fit R2's 8 KiB metadata limit. An account's only free-form field is the
+email (≤ 254 characters); a share's record grows with its pending upload paths (≤ 512
+characters each), which alone could pass the limit in about a dozen, so a reservation that
+would take the record's JSON past 6 KiB (`MAX_RECORD_BYTES`) is refused with 413. The rest
+is headroom for writes that add to a record, a takedown or the sweep. The same PUT
+maintains the object and its index; there is no second index object or paid database.
 
 Older layouts (nested `sites/{u}/{s}/_meta` + `_gen`, JSON bodies, `legacySiteIds`) were
 migrated in one pass on 2026-10-18 and are no longer read. The accepted
@@ -310,7 +312,11 @@ tar cf - -C ./dist . | curl -s -X PUT --data-binary @- https://agenthost.page/sh
 The PUT lands on the live key, before completion. A reader who misses the cache in that
 window gets the new file a little early — the same non-atomic window publish already
 accepts; staging plus a server-side copy would double the writes of a 5 GB file to close
-it. An upload never completed is deleted by the sweep, with its reservation, after a day.
+it. A presigned URL also keeps working for its 15 minutes whatever happens to the file, so
+`DELETE /shares/{id}/files/{path}` refuses (409, with `Retry-After`) a file written less
+than 15 minutes ago: the URL could put it back where no record counts it. R2 only knows
+when a file was written, not how, so a file a publish just wrote waits too. An upload
+never completed is deleted by the sweep, with its reservation, after a day.
 Presigning needs a bucket-scoped R2 S3 key as Worker secrets. R2 caps a single PUT at 5 GB,
 which is the paid per-file cap.
 
