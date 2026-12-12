@@ -197,6 +197,6 @@ describe("PATCH /account", () => {
   });
 });
 
-const adminSuspend = (username: string) => new Request("https://admin.example.com/admin/api/suspend", {
+const adminSuspend = (username: string) => new Request("http://localhost/admin/api/suspend", {
   method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ username }),
 });
