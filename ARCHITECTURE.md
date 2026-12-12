@@ -283,6 +283,14 @@ tar cf - -C ./dist . | curl -s -X PUT --data-binary @- https://agenthost.page/sh
 
    One link, nothing to choose: `url` always carries the key (unless the share is public),
    on every write and on `GET /shares/{id}`.
+8. **Warm the share where it was published** (`warmShare`, after the response, in
+   `waitUntil`): the Worker serves itself `/` and up to `WARM.files` of the files just
+   written (each at most `WARM.maxBytes`), so their routes, bodies, rendered Markdown and
+   doc index land in this location's cache. An agent usually runs near the person it
+   hands the link to, so their first open finds the record copy and everything else
+   already at the edge. An agent publishing from a far-away cloud warms a location its
+   reader will not use; the Cache API cannot write anywhere else, and that reader pays
+   one cold open as before.
 
 ### 5.5 Presigned uploads
 
@@ -327,20 +335,43 @@ Worker on `*.agenthost.page/*`, `run_worker_first` enabled:
      hyphen-free) → `{username, siteId}`; it's a share request.
 2. The path, percent-decoded, is the file path within the share (`{rest}`); `siteId` came
    from the Host. Files are stored under their decoded names, so `/a%20b.pdf` is `a b.pdf`.
-3. Read the authoritative site record fresh: **one R2 GET** for generation, takedown and
-   access state, never cached. Nothing is sent, stored in a cache, or answered with a
-   conditional 304 before that record allows the request.
+3. Read the site record: **one R2 HEAD** for generation, takedown and access state,
+   unless this edge location read or wrote it less than `RECORD_TTL_MS` (30 s) ago. Then
+   the copy kept in the hint decides and R2 is not asked. Nothing is sent, stored in a
+   cache, or answered with a conditional 304 before a record allows the request.
+
+   **Why a copy may decide.** The bucket sits in eastern North America (R2 has no South
+   American location), so for most readers the record read is the whole cost of a warm
+   request: ~150 ms from Brazil against ~30 ms for anything answered at the edge. The
+   price is bounded staleness in *other* locations: a key rotation, a switch to private,
+   a takedown or a delete can take up to 30 s to reach a reader whose location holds a
+   copy. Live reload already tolerated 15 s for a publish. The copy is bounded on the
+   unsafe side only:
+   - **Only a fresh record refuses.** A refusal from a copy (wrong key, private, gone)
+     is checked again against R2, so a reader holding the key the share was just rotated
+     to, or a share that just opened up, is let in at once. The rate limiter counts only
+     that second check.
+   - **Every committed record is written to the location that committed it**
+     (`updateMeta`), and a delete removes it (`deleteSite`), so whoever made a change
+     sees it at once from where they made it.
+   - **No key is cached.** The copy holds the key's SHA-256 (the gate accepts a hash,
+     as it does for keys minted before keys were stored), and HTML validators hash the
+     key, so a copy and a fresh read agree on them.
+   - **Renewed before it lapses.** A request served from a copy older than half the TTL
+     reads the record in the background, so a share in steady use never waits on R2.
+   No Cache API purge is involved: `cache.delete` reaches only the local location, which
+   is why the bound is a TTL and not an invalidation.
 
    **Steps 4–6 start while that read is in flight** (`src/generation.ts`), so an open costs
    the slower of "read the record" and "find the content", not their sum — one R2 round
    trip, where it used to be two or more. The record still decides; what was started is
    used only if it allows the request, and is cancelled otherwise. Two things make the
    head start possible:
-   - A **hint**: the generation this edge location last saw for the share and whether it
-     was public, kept in the Cache API (`https://as-hints.internal/{username}/{siteId}`).
-     It is refreshed by every fresh record read that finds it out of date, by the `/_gen`
-     poll that notices a publish (so the reload that follows starts from the new
-     generation), and by publish itself for readers near the publisher. With a hint, the
+   - A **hint**: the generation this edge location last saw for the share, whether it
+     was public, and the record copy above, kept in the Cache API
+     (`https://as-hints.internal/{username}/{siteId}`). It is rewritten by every fresh
+     record read, by the `/_gen` poll (so the reload that follows a publish starts from
+     the new generation), and by every record write. With a hint, the
      route and body caches are asked under its generation and R2 only for what they lack.
      Without one, this location has not served the share lately, so the caches are
      skipped and the files are read straight from R2.
@@ -400,9 +431,10 @@ Worker on `*.agenthost.page/*`, `run_worker_first` enabled:
    `Content-Disposition: attachment`; `?raw` serves Markdown source as plain text. Both
    are set after the cache, so one entry serves every variant.
 
-Warm requests still pay for the fresh record read, but no file-resolution R2 operations,
-and their cache lookups overlap that read. The serving regression tests enforce these
-storage-operation budgets:
+Warm requests make no R2 operation at all while their location's record copy is fresh.
+Once it has lapsed they pay the record read, but no file-resolution R2 operations, and
+their cache lookups overlap that read. The serving regression tests enforce these
+storage-operation budgets for a lapsed copy:
 
 | Warm request | Before | After |
 | --- | ---: | ---: |

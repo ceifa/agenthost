@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { handleSite, cacheKeyPath } from "../src/serve";
+import { handleSite, cacheKeyPath, warmShare } from "../src/serve";
 import { sha256Hex } from "../src/ids";
-import { CACHE_MAX_BYTES, RENDER_VERSION } from "../src/config";
+import { CACHE_MAX_BYTES, RECORD_TTL_MS, RENDER_VERSION } from "../src/config";
 import type { Env } from "../src/env";
 import type { SiteMeta } from "../src/storage";
 
@@ -24,6 +24,7 @@ function fixture(files: Record<string, string>, types: Record<string, string> = 
       // Consume the cache branch as the Cache API does, including streamed bodies.
       cacheEntries.set(req.url, new Response(await res.arrayBuffer(), res));
     }),
+    delete: vi.fn(async (req: Request) => cacheEntries.delete(req.url)),
   };
   const bucket = {
     get: vi.fn(async (key: string, _opts?: unknown) => {
@@ -69,7 +70,16 @@ function fixture(files: Record<string, string>, types: Record<string, string> = 
     await settle();
     vi.clearAllMocks();
   };
-  return { meta, objects, bucket, cache, cacheEntries, request, settle, warm };
+  // Ages this location's copy of the record by `ms`; by default until it no
+  // longer stands in for R2, as when the record changed somewhere else.
+  const lapse = async (ms = RECORD_TTL_MS) => {
+    for (const [url, res] of cacheEntries) {
+      if (!url.startsWith("https://as-hints.internal/")) continue;
+      const hint = await res.clone().json<{ at: number }>();
+      cacheEntries.set(url, new Response(JSON.stringify({ ...hint, at: hint.at - ms }), res));
+    }
+  };
+  return { meta, objects, bucket, cache, cacheEntries, env, ctx, request, settle, warm, lapse };
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -98,17 +108,20 @@ describe("serving I/O budgets", () => {
     expect(unchanged.status).toBe(304);
     expect(await unchanged.text()).toBe("");
     expect(f.bucket.get).not.toHaveBeenCalled();
-    expect(f.bucket.head.mock.calls.map(([key]) => key)).toEqual(controlKeys);
+    expect(f.bucket.head).not.toHaveBeenCalled();
     // The route, from where this location last left off; no body lookup.
     expect(lookups(f)).toEqual(["as-hints.internal", "as-routes.internal"]);
     f.meta.public = false;
     f.meta.accessKey = "secret";
+    await f.lapse();
     expect((await f.request("/", { "if-none-match": etag })).status).toBe(401);
     const authorized = await f.request("/", { "if-none-match": etag, cookie: "as_auth_docs=secret" });
     expect(authorized.status).toBe(200);
     expect(authorized.headers.get("etag")).not.toBe(etag);
     await authorized.text();
     f.meta.tombstone = true;
+    await f.settle();
+    await f.lapse();
     expect((await f.request("/", { "if-none-match": etag, cookie: "as_auth_docs=secret" })).status).toBe(410);
     await f.settle();
   });
@@ -133,6 +146,7 @@ describe("serving I/O budgets", () => {
     f.objects.delete(prefix + "old.md");
     f.objects.set(prefix + "new.md", "# New");
     f.meta.generation = 2;
+    await f.lapse();
     const html = await (await f.request()).text();
     expect(html).toContain('href="/new.md"');
     expect(html).not.toContain('href="/old.md"');
@@ -143,16 +157,19 @@ describe("serving I/O budgets", () => {
     { name: "static asset", files: { "app.css": "body{}" }, path: "/app.css" },
     { name: "directory HTML", files: { "guide/index.html": "<body>Guide</body>" }, path: "/guide" },
     { name: "Markdown homepage", files: { "README.md": "# Home", "SUMMARY.md": "- [Home](README.md)" }, path: "/" },
-  ])("reads one fresh merged record for a warm $name", async ({ files, path }) => {
+  ])("reads nothing from R2 for a warm $name, and only the record once its copy lapses", async ({ files, path }) => {
     const f = fixture(files);
     await f.warm(path);
-    const res = await f.request(path);
-    expect(res.status).toBe(200);
-    await res.text();
-    await f.settle();
-    expect(f.bucket.get).not.toHaveBeenCalled();
-    expect(f.bucket.head.mock.calls.map(([key]) => key)).toEqual(controlKeys);
-    expect(f.bucket.list).not.toHaveBeenCalled();
+    for (const record of [[], controlKeys]) {
+      const res = await f.request(path);
+      expect(res.status).toBe(200);
+      await res.text();
+      await f.settle();
+      expect(f.bucket.get).not.toHaveBeenCalled();
+      expect(f.bucket.head.mock.calls.map(([key]) => key)).toEqual(record);
+      expect(f.bucket.list).not.toHaveBeenCalled();
+      await f.lapse();
+    }
   });
 
   it("resolves a new homepage immediately after the generation changes", async () => {
@@ -160,6 +177,7 @@ describe("serving I/O budgets", () => {
     await f.warm();
     f.objects.set(prefix + "index.html", "<body>New home</body>");
     f.meta.generation = 2;
+    await f.lapse();
     expect(await (await f.request()).text()).toContain("New home");
     expect(f.bucket.get).toHaveBeenCalledWith(prefix + "index.html", undefined);
     await f.settle();
@@ -172,7 +190,7 @@ describe("serving I/O budgets", () => {
     const html = await (await f.request()).text();
     expect(html).toContain("Home");
     expect(html).toContain('href="/next.md"');
-    expect(f.bucket.head.mock.calls.map(([key]) => key)).toEqual(controlKeys);
+    expect(f.bucket.head).not.toHaveBeenCalled();
     expect(f.bucket.list).not.toHaveBeenCalled();
     await f.settle();
   });
@@ -256,9 +274,11 @@ describe("serving I/O budgets", () => {
     });
     f.meta.public = false;
     f.meta.accessKey = "new-key";
+    await f.lapse();
     const denied = await f.request();
     expect(denied.status).toBe(401);
     expect(await denied.text()).not.toContain("Secret");
+    await f.settle();
     f.meta.tombstone = true;
     const gone = await f.request();
     expect(gone.status).toBe(410);
@@ -278,6 +298,7 @@ describe("serving I/O budgets", () => {
     expect((await f.request("/", { cookie: "as_auth_docs=old-key" })).status).toBe(200);
     await f.settle();
     f.meta.accessKey = "new-key";
+    await f.lapse();
     expect((await f.request("/", { cookie: "as_auth_docs=old-key" })).status).toBe(401);
     expect((await f.request("/", { cookie: "as_auth_docs=new-key" })).status).toBe(200);
     const login = await f.request("/?k=new-key");
@@ -608,6 +629,7 @@ describe("work started while the record is read", () => {
     await f.warm(); // this location now expects generation 1
     f.objects.set(prefix + "app.css", "body{color:red}");
     f.meta.generation = 2;
+    await f.lapse();
     expect(await (await f.request("/app.css")).text()).toBe("body{color:red}");
     await f.settle();
     expect(contentReads(f)).toEqual(["app.css"]);
@@ -622,6 +644,7 @@ describe("work started while the record is read", () => {
     await f.warm("/app.css");
     f.objects.set(prefix + "app.css", "body{color:red}");
     f.meta.generation = 2;
+    await f.lapse();
     expect(await (await f.request("/app.css")).text()).toBe("body{color:red}");
     await f.settle();
     // The next request starts from generation 2.
@@ -646,6 +669,68 @@ describe("work started while the record is read", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toContain("Home");
     await f.settle();
+  });
+});
+
+describe("the record this location keeps", () => {
+  const locked = (files: Record<string, string>) => {
+    const f = fixture(files);
+    f.meta.public = false;
+    f.meta.accessKey = "old-key";
+    return f;
+  };
+
+  it("lets the key a share was rotated to in at once, and the old one only until the copy lapses", async () => {
+    const f = locked({ "index.html": "<body>Home</body>" });
+    await f.warm("/?k=old-key");
+    f.meta.accessKey = "new-key";
+    // A refusal from the copy is checked against the record itself.
+    expect((await f.request("/", { cookie: "as_auth_docs=new-key" })).status).toBe(200);
+    expect(f.bucket.head.mock.calls.map(([key]) => key)).toEqual(controlKeys);
+    await f.settle();
+    // That read is now the copy; elsewhere the old key holds until it lapses.
+    const g = locked({ "index.html": "<body>Home</body>" });
+    await g.warm("/?k=old-key");
+    g.meta.accessKey = "new-key";
+    expect((await g.request("/", { cookie: "as_auth_docs=old-key" })).status).toBe(200);
+    await g.settle();
+    await g.lapse();
+    expect((await g.request("/", { cookie: "as_auth_docs=old-key" })).status).toBe(401);
+    await g.settle();
+  });
+
+  it("renews its copy in the background once half its life is gone", async () => {
+    const f = fixture({ "app.css": "body{}" });
+    await f.warm("/app.css");
+    await f.lapse(RECORD_TTL_MS / 2);
+    f.meta.generation = 2;
+    // Served from the copy, while the record is read for the next request.
+    expect(await (await f.request("/app.css")).text()).toBe("body{}");
+    await f.settle();
+    expect(f.bucket.head.mock.calls.map(([key]) => key)).toEqual(controlKeys);
+    vi.clearAllMocks();
+    await (await f.request("/app.css")).text();
+    await f.settle();
+    expect(f.bucket.head).not.toHaveBeenCalled();
+    expect([...f.cacheEntries.keys()]).toContain("https://as-cache.internal/u/docs/g2/app.css");
+  });
+
+  it("leaves what was just published ready for its first reader", async () => {
+    const f = fixture({ "README.md": "# Home", "guide.md": "# Guide", "app.css": "body{}" });
+    f.meta.public = false;
+    f.meta.accessKey = "key";
+    await warmShare(f.env, f.ctx, "u", "docs", { ...f.meta, createdAt: 1, bytes: 0, fileCount: 3 }, ["guide.md", "app.css"]);
+    await f.settle();
+    vi.clearAllMocks();
+    for (const path of ["/?k=key", "/guide.md", "/app.css"]) {
+      const res = await f.request(path, { cookie: "as_auth_docs=key" });
+      expect(res.status).toBe(200);
+      await res.text();
+    }
+    await f.settle();
+    expect(f.bucket.get).not.toHaveBeenCalled();
+    expect(f.bucket.list).not.toHaveBeenCalled();
+    expect(f.bucket.head).not.toHaveBeenCalled();
   });
 });
 
@@ -710,7 +795,7 @@ describe("static conditional cache requests", () => {
     expect(res.headers.get("cache-control")).toBe("no-cache");
     expect(res.headers.get("x-robots-tag")).toContain("noindex");
     expect(f.bucket.get).not.toHaveBeenCalled();
-    expect(f.bucket.head.mock.calls.map(([key]) => key)).toEqual(controlKeys);
+    expect(f.bucket.head).not.toHaveBeenCalled();
   });
 
   it("stores length and modification time for native cache range/validator support", async () => {

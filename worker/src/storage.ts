@@ -2,6 +2,8 @@
 // store; read-after-write is strongly consistent per object, which is what lets
 // the publish→serve loop work without any other coordination primitive.
 
+import { forgetHint, writeHint } from "./generation";
+
 // A share: one tree of files on its own subdomain. Written only through
 // updateMeta, never as a plain put. The access key is stored as
 // is: it is meant to travel in URLs, and anyone who can read this record can
@@ -122,7 +124,10 @@ export async function updateMeta(
       if (trusted) continue;
       return null;
     }
-    if (await putJson(b, key, next, current.etag !== null ? { etagMatches: current.etag } : { etagDoesNotMatch: "*" })) return next;
+    if (await putJson(b, key, next, current.etag !== null ? { etagMatches: current.etag } : { etagDoesNotMatch: "*" })) {
+      await writeHint(u, s, next);
+      return next;
+    }
   }
   throw new RecordBusyError(u, s);
 }
@@ -249,6 +254,7 @@ export async function deleteSite(b: R2Bucket, username: string, siteId: string):
     await deleteKeys(b, page.objects.map(o => o.key));
   }
   await b.delete([metaKey(username, siteId), visitKey(username, siteId)]);
+  await forgetHint(username, siteId);
 }
 
 // `{username}/{siteId}` after a control prefix. Neither part contains a slash.

@@ -3,12 +3,12 @@
 // R2 get / markdown render / file index → Share-widget + live-reload injection → noindex.
 
 import type { Env } from "./env";
-import { AUTH_COOKIE_PREFIX, CACHE_MAX_BYTES, RENDER_VERSION, LIVE } from "./config";
-import { sha256Hex, contentTypeFor, encodePath, shareUrl } from "./ids";
+import { AUTH_COOKIE_PREFIX, CACHE_MAX_BYTES, RENDER_VERSION, LIVE, RECORD_TTL_MS } from "./config";
+import { sha256Hex, contentTypeFor, encodePath, shareUrl, siteHost } from "./ids";
 import { checkAccessKey, type KeyLogin } from "./auth";
-import { committedFiles, getMeta, listAll, siteFileKey, sitePrefix, visitKey, type SiteMeta } from "./storage";
+import { committedFiles, getMeta, listAll, mapBounded, siteFileKey, sitePrefix, visitKey, type SiteMeta } from "./storage";
 import { renderDoc, homeDoc, loadDocIndexCached, readMarkdownSource, type LoadedDocIndex } from "./markdown";
-import { hintOf, knownGen, readHint, writeHint, type Gen } from "./generation";
+import { forgetHint, knownGen, readHint, trustedRecord, writeHint, type Gen } from "./generation";
 import { shareWidget, liveScript, notFoundHtml, goneHtml, fileIndexHtml, STRIP_KEY_SCRIPT } from "./templates";
 
 // noindex on every hosted-site response — only the apex landing is indexable.
@@ -342,14 +342,27 @@ export async function handleSite(
   const lookupBody = (t: Target, g: number) =>
     cache.match(new Request(cacheKeyPath(username, siteId, g, t, asFile), isPage(t) ? undefined : { headers: cacheHeaders }));
 
-  // The record decides everything below, and it is one R2 round trip away. The
+  // The record decides everything below. A copy this location read or wrote
+  // moments ago stands in for it; otherwise it is one R2 round trip away. The
   // route and the content are another, so they start now instead of after it:
   // an open then costs the slower of the two, not their sum. Nothing started
   // here is sent, or stored, unless the record goes on to allow the request.
-  const reading = getMeta(env.SITES, username, siteId);
-  reading.catch(() => {}); // raised where it is awaited
   const readable = req.method === "GET" || req.method === "HEAD";
   const hint = readable ? await readHint(username, siteId) : null;
+  const trusted = trustedRecord(hint);
+  const readFresh = () => {
+    const reading = getMeta(env.SITES, username, siteId);
+    reading.catch(() => {}); // raised where it is awaited
+    return reading;
+  };
+  // Renewed in the background before it lapses, so a share in steady use
+  // never waits on R2 for it.
+  const renew = async () => {
+    const meta = await readFresh();
+    await (meta ? writeHint(username, siteId, meta) : forgetHint(username, siteId));
+  };
+  if (trusted && trusted.age >= RECORD_TTL_MS / 2) ctx.waitUntil(renew().catch(() => {}));
+  const reading = trusted ? null : readFresh();
   // Only for a request that could be let in: one with a key or this share's
   // cookie, or any at all when the share was last seen open to everyone.
   const credential = url.searchParams.has("k") || (req.headers.get("cookie") ?? "").includes(`${AUTH_COOKIE_PREFIX}${siteId}=`);
@@ -388,18 +401,27 @@ export async function handleSite(
     return response;
   };
 
-  // The record's verdict: who is reading, or what to tell them instead.
-  const admit = async (): Promise<Response | { meta: SiteMeta; key: string | null; login: KeyLogin | null }> => {
-    const meta = await reading;
+  // A record's verdict: who is reading, or what to tell them instead.
+  const verdict = async (meta: SiteMeta | null, fresh: boolean): Promise<Response | { meta: SiteMeta; key: string | null; login: KeyLogin | null }> => {
     if (!meta) return htmlResponse(notFoundHtml(), 404);
     if (meta.tombstone) return htmlResponse(goneHtml(), 410);
-    if (readable && (hint?.gen !== meta.generation || hint.open !== hintOf(meta).open)) ctx.waitUntil(writeHint(username, siteId, meta));
     if (meta.public || !(meta.accessKey || meta.keyHash)) return { meta, key: null, login: null };
     const gate = await checkAccessKey(req, env, {
-      accessKey: meta.accessKey, keyHash: meta.keyHash, label: siteId, cookieName: AUTH_COOKIE_PREFIX + siteId, limiterKey: siteId,
+      accessKey: meta.accessKey, keyHash: meta.keyHash, label: siteId, cookieName: AUTH_COOKIE_PREFIX + siteId, limiterKey: siteId, throttle: fresh,
     });
     if (gate instanceof Response) return gate;
     return typeof gate === "string" ? { meta, key: gate, login: null } : { meta, key: gate.key, login: gate };
+  };
+  const admit = async () => {
+    if (trusted) {
+      const answer = await verdict(trusted.meta, false);
+      if (!(answer instanceof Response)) return answer;
+      // Only a fresh record refuses: the reader may hold the key it was just
+      // rotated to, or the share may have opened up or come back.
+    }
+    const meta = await (reading ?? readFresh());
+    if (readable) ctx.waitUntil(meta ? writeHint(username, siteId, meta) : forgetHint(username, siteId));
+    return verdict(meta, true);
   };
   let admitted: Awaited<ReturnType<typeof admit>>;
   try {
@@ -482,9 +504,11 @@ export async function handleSite(
   // redeploy.
   const serveHtmlCached = async (produce: () => Promise<BodyInit | null>): Promise<Response> => {
     // The body also depends on our decoration and the current access policy.
-    // Fresh authorization runs before evaluating this validator. No key is
-    // stored in a shared cache entry or exposed in an ETag.
-    const etag = `W/"${await sha256Hex(JSON.stringify([versionTag(gen), target.relPath, host, meta.public, meta.accessKey ?? meta.keyHash, meta.lastDeployAt]))}"`;
+    // Authorization runs before evaluating this validator. No key is stored in
+    // a shared cache entry or exposed in an ETag. The key goes in as its hash,
+    // all a record copy from the edge cache has, so both agree on the ETag.
+    const keyHash = meta.accessKey ? await sha256Hex(meta.accessKey) : meta.keyHash;
+    const etag = `W/"${await sha256Hex(JSON.stringify([versionTag(gen), target.relPath, host, meta.public, keyHash, meta.lastDeployAt]))}"`;
     // A login always gets the page: a 304 would reuse a copy that may predate the key.
     const matches = !login && (req.method === "GET" || req.method === "HEAD") && etagMatches(req.headers.get("if-none-match"), etag);
     if (matches || req.method === "HEAD") {
@@ -624,4 +648,22 @@ export async function handleSite(
     return new Response(served, { status, headers: present(h) });
   }
   return new Response(bodyObj.body, { status, headers: present(h) });
+}
+
+// Opens a share that was just published, from the location that published it,
+// so the first reader nearby (usually whoever the agent hands the link to)
+// finds its routes and bodies cached. Best effort: a page that fails here is
+// simply read on its first real visit.
+export async function warmShare(env: Env, ctx: ExecutionContext, username: string, siteId: string, meta: SiteMeta, paths: string[]): Promise<void> {
+  const host = siteHost(username, siteId, env.APEX_HOST);
+  const headers = new Headers();
+  if (!meta.public && meta.accessKey) headers.set("cookie", `${AUTH_COOKIE_PREFIX}${siteId}=${meta.accessKey}`);
+  await mapBounded(["", ...paths], async path => {
+    try {
+      const res = await handleSite(new Request(`https://${host}/${encodePath(path)}`, { headers }), env, ctx, username, siteId, host);
+      await res.arrayBuffer();
+    } catch {
+      /* left for the first visit */
+    }
+  });
 }
