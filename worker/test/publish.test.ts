@@ -387,6 +387,19 @@ describe("new anonymous accounts", () => {
     expect(f.head).not.toHaveBeenCalled();
   });
 
+  // Regression: two addresses could spend the one shared budget for everyone.
+  it("hold one caller to its own share of the budget without spending it", async () => {
+    const f = await fixture();
+    const shared = vi.fn(async () => ({ success: true }));
+    const perIp = vi.fn(async () => ({ success: false }));
+    Object.assign(f.env, { SIGNUP_LIMITER: { limit: shared }, SIGNUP_IP_LIMITER: { limit: perIp } });
+    const res = await handlePublish(new Request("https://example.com/shares/x", { method: "PUT", body: "# hi", headers: { "cf-connecting-ip": "203.0.113.7" } }), f.env, "x");
+    expect(res.status).toBe(429);
+    expect(perIp.mock.calls).toEqual([[{ key: "203.0.113.7" }]]);
+    expect(shared).not.toHaveBeenCalled();
+    expect(f.put).not.toHaveBeenCalled();
+  });
+
   it("do not hold back an account that already has its token", async () => {
     const f = await fixture();
     (f.env as { SIGNUP_LIMITER: unknown }).SIGNUP_LIMITER = { limit: async () => ({ success: false }) };

@@ -261,8 +261,10 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
   } else {
     // Anonymous → always a brand-new account (owned shares require the token).
     // Each one comes with a full free quota, so the per-IP limit above bounds
-    // nothing for someone with many addresses. This one is shared by everyone.
-    if (!(await env.SIGNUP_LIMITER.limit({ key: "anonymous" })).success) {
+    // nothing for someone with many addresses. This one is shared by everyone, so
+    // a caller is held to its own small share of it first.
+    if (!(await env.SIGNUP_IP_LIMITER.limit({ key: clientIp(req) })).success ||
+        !(await env.SIGNUP_LIMITER.limit({ key: "anonymous" })).success) {
       return json({ error: "too many new accounts right now — retry shortly, or send the ownerToken you already have" }, 429);
     }
     do {

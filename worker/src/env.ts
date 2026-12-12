@@ -29,4 +29,8 @@ export interface Env {
   // Not per caller: one shared budget for new anonymous accounts, each of which
   // comes with a full free quota.
   SIGNUP_LIMITER: RateLimit;
+  // Per IP, checked first so one caller gets only a small share of SIGNUP_LIMITER.
+  SIGNUP_IP_LIMITER: RateLimit;
+  // Per username, after the token verifies: bounds every owner-API call.
+  OWNER_LIMITER: RateLimit;
 }

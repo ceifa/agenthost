@@ -44,7 +44,12 @@ export async function verifyOwner(req: Request, env: Env): Promise<OwnerResult> 
 
 export async function requireOwner(c: AppContext): Promise<OwnerCtx | Response> {
   const owner = await verifyOwner(c.req.raw, c.env);
-  return owner.ok ? owner.ctx : c.json({ error: owner.error }, owner.status);
+  if (!owner.ok) return c.json({ error: owner.error }, owner.status);
+  // Keyed on the account, not the IP, so a token can't be looped from many addresses.
+  if (!(await c.env.OWNER_LIMITER.limit({ key: owner.ctx.username })).success) {
+    return c.json({ error: "rate limit exceeded — slow down and retry shortly" }, 429);
+  }
+  return owner.ctx;
 }
 
 // The owner and the share named by the route's :id, or the response to send instead.
