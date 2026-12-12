@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { apexApp } from "../src/apex";
+import { handleAdmin } from "../src/admin";
 import { getMeta, getUser } from "../src/storage";
 import { sha256Hex } from "../src/ids";
 import { testBucket } from "./test-bucket";
@@ -121,4 +122,55 @@ describe("PATCH /account", () => {
     expect(await (await f.call("PATCH", "/account", { email: "me@x.com" })).json()).toEqual({ username: "alice", email: "me@x.com" });
     expect((await getUser(f.bucket, "alice"))!.email).toBe("me@x.com");
   });
+
+  it("cannot undo a suspension that lands while its body is still arriving", async () => {
+    const f = await fixture();
+    let send!: (text: string) => void;
+    let end!: () => void;
+    const body = new ReadableStream<Uint8Array>({ start(ctrl) {
+      send = text => ctrl.enqueue(new TextEncoder().encode(text));
+      end = () => ctrl.close();
+    } });
+    const res = apexApp.fetch(new Request("https://example.com/account", {
+      method: "PATCH", body, headers: { authorization: "Bearer alice.owner", "content-type": "application/json" },
+      ...({ duplex: "half" } as object),
+    }), f.env);
+    send('{"email":"me@x.com"');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect((await handleAdmin(adminSuspend("alice"), f.env)).status).toBe(200);
+    send("}");
+    end();
+    expect(await (await res).json()).toEqual({ error: "account suspended" });
+    expect(await getUser(f.bucket, "alice")).toMatchObject({ suspended: true });
+  });
+
+  it("cannot undo a suspension that lands after the token was checked", async () => {
+    const f = await fixture();
+    const read = f.head.getMockImplementation()!;
+    let reads = 0;
+    f.head.mockImplementation(async (key: string) => {
+      const obj = await read(key);
+      if (key === "_users/alice" && ++reads === 1) {
+        f.json("_users/alice", { tokenHash: await sha256Hex("owner"), plan: "free", createdAt: 0, suspended: true });
+        f.records.get("_users/alice")!.body = "suspended";
+      }
+      return obj;
+    });
+    const res = await f.call("PATCH", "/account", { email: "me@x.com" });
+    expect(res.status).toBe(403);
+    expect(await getUser(f.bucket, "alice")).toMatchObject({ suspended: true });
+    expect((await getUser(f.bucket, "alice"))!.email).toBeUndefined();
+  });
+
+  it("writes nothing when the email is unchanged", async () => {
+    const f = await fixture();
+    expect((await f.call("PATCH", "/account", { email: "me@x.com" })).status).toBe(200);
+    f.put.mockClear();
+    expect((await f.call("PATCH", "/account", { email: "me@x.com" })).status).toBe(200);
+    expect(f.put).not.toHaveBeenCalled();
+  });
+});
+
+const adminSuspend = (username: string) => new Request("https://admin.example.com/admin/api/suspend", {
+  method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ username }),
 });

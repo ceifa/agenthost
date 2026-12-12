@@ -69,10 +69,21 @@
 
   async function suspend(suspended) {
     try {
-      const d = await post("/suspend", { username: user.username, suspended });
+      // One call takes down a bounded number of shares; carry on while any are left.
+      let d = await post("/suspend", { username: user.username, suspended });
+      let takenDown = d.takenDown;
+      while (d.done === false && d.takenDown > 0) {
+        d = await post("/suspend", { username: user.username, suspended });
+        takenDown += d.takenDown;
+      }
       onchange({ suspended });
-      if (suspended) for (const s of sites) s.tombstone = true;
-      flash(suspended ? `${user.username} suspended, ${d.takenDown} shares taken down` : `${user.username} can publish again; its shares stay down until restored`);
+      if (!suspended) return flash(`${user.username} can publish again; its shares stay down until restored`);
+      if (d.done === false || d.failed.length) {
+        await load();
+        return flash(`${user.username} suspended, ${takenDown} shares taken down; the rest failed, take them down below`, true);
+      }
+      for (const s of sites) s.tombstone = true;
+      flash(`${user.username} suspended, ${takenDown} shares taken down`);
     } catch (e) {
       flash(e.message, true);
     }

@@ -37,6 +37,11 @@ export const UPLOAD_EXPIRY_MS = 24 * 60 * 60 * 1000;
 // subrequests) lower maxOps to about 40.
 export const SWEEP = { maxOps: 8_000, maxMs: 10 * 60_000 };
 
+// An admin suspension takes shares down until it has spent this many R2
+// operations, then answers `done: false` and the console calls it again. Sized
+// for the Free plan's 50 subrequests; on Paid it can be raised to thousands.
+export const SUSPEND_MAX_OPS = 40;
+
 // A file under no share record is deleted by the sweep once it is this old. A
 // first publish writes its files before its record, and a presigned URL can
 // write for 15 minutes; a day is far past both.

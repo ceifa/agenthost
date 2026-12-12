@@ -83,12 +83,13 @@ export async function readMeta(b: R2Bucket, u: string, s: string): Promise<MetaV
   return metaVersion(await b.head(metaKey(u, s)));
 }
 export const getUser = (b: R2Bucket, u: string) => getJson<UserRecord>(b, userKey(u));
+// Only for minting an account; a change to one goes through updateUser.
 export const putUser = async (b: R2Bucket, u: string, rec: UserRecord): Promise<void> => { await putJson(b, userKey(u), rec); };
 
-// Thrown when a share record changed under every attempt to update it.
+// Thrown when a record changed under every attempt to update it.
 export class RecordBusyError extends Error {
-  constructor(username: string, siteId: string) {
-    super(`share ${username}/${siteId} is being changed by other requests; retry`);
+  constructor(username: string, siteId?: string) {
+    super(`${siteId === undefined ? `account ${username}` : `share ${username}/${siteId}`} is being changed by other requests; retry`);
     this.name = "RecordBusyError";
   }
 }
@@ -130,6 +131,25 @@ export async function updateMeta(
     }
   }
   throw new RecordBusyError(u, s);
+}
+
+// updateMeta for an account record, so an owner request that read the account
+// before the admin suspended it, changed its plan or renamed it cannot write
+// the old version back.
+export async function updateUser(
+  b: R2Bucket,
+  u: string,
+  change: (current: UserRecord | null) => UserRecord | null,
+): Promise<UserRecord | null> {
+  const key = userKey(u);
+  for (let attempt = 0; attempt < UPDATE_ATTEMPTS; attempt++) {
+    const obj = await b.head(key);
+    const json = obj?.customMetadata?.json;
+    const next = change(json ? JSON.parse(json) as UserRecord : null);
+    if (!next) return null;
+    if (await putJson(b, key, next, obj ? { etagMatches: obj.etag } : { etagDoesNotMatch: "*" })) return next;
+  }
+  throw new RecordBusyError(u);
 }
 
 export async function* objectPages(b: R2Bucket, prefix: string): AsyncGenerator<R2Objects> {

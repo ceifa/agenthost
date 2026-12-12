@@ -190,6 +190,13 @@ object's body, and a record's JSON lives in its metadata, so each write also put
 random stamp in the body: without it every version would share the etag of the empty
 string. Records written before this have an empty body; the first write stamps them.
 
+Account records have the same problem and the same fix. `PATCH /account` used to write
+back the record it verified the token against, so a request whose body arrived slowly
+could land after the admin's suspension, plan change or rename and undo it. Every change
+to an existing account now goes through `updateUser`, the same conditional loop;
+`PATCH /account` reads its body before the account and refuses inside the change if the
+account was suspended or its token replaced meanwhile. `putUser` only mints new accounts.
+
 The publish commits its own `generation`, `bytes` and `fileCount` on top of whatever the
 record holds at that moment, so access state (`accessKey`, `public`, `tombstone`) and
 `pending` reservations always come from the latest version. What stays non-atomic is the
@@ -687,13 +694,15 @@ Three tiers, friction-zero default, founder-gated upgrades:
   = start over at new URLs (documented plainly).
 - **Recovery email (optional, free).** `PATCH /account` attaches a recovery/abuse contact
   (unverified string in v1).
-- **Paid (founder enables via admin).** Custom username (rename, one `R2.head` collision
-  check).
+- **Paid (founder enables via admin).** Custom username (rename; the new account record
+  is created only if the name is free, so two renames cannot both win it).
   A rename keeps the token's secret but changes its prefix: the owner now sends
   `{newname}.{secret}`. The customer's URLs change anyway, so they have to be told either way;
   an alias record for the old name was rejected as permanent machinery for a rare,
-  operator-driven event. Rename copies every file through the Worker, which is slow for
-  large accounts but needs no CPU and has no duration limit.
+  operator-driven event. Rename first suspends the old name, so a publish under it that
+  was verified earlier cannot land after its files have moved. It then copies every file
+  through the Worker: no CPU and no duration limit, but a GET and a PUT per object, so on
+  Workers Free (50 subrequests) it fails past about twenty objects and is not resumable.
 
 ---
 
@@ -813,14 +822,19 @@ Public-by-default publishing means day-one abuse risk. Controls, **no Durable Ob
   domain's search reputation.
 - **Per-IP rate limits** on publishes, uploads and wrong access keys.
 - **Size/count/quota caps** (above), enforced during untar.
-- **Takedown** in the admin (§8): the share serves 410. It holds against its owner: a
+- **Takedown** in the admin (§8): the share serves 410, and its pending uploads are dropped
+  with whatever landed at their paths, so the write always shrinks the record and a record
+  filled to R2's metadata limit cannot refuse it. It holds against its owner: a
   publish keeps it (the record is updated, never replaced, §4), and the owner can't delete
   a taken-down share, because deleting the record would delete the takedown and free the
   address for the next PUT. For the same reason the sweep, once its retention runs out,
   deletes its files but keeps the record.
 - **Suspension** in the admin: a takedown stops one address, and the same token would
   publish the next. Suspending sets `suspended` on the account and takes down every share
-  it has; the owner API then answers every call with 403 `account suspended`. Lifting it
+  it has; the owner API then answers every call with 403 `account suspended`. One call
+  takes down as many shares as `SUSPEND_MAX_OPS` (`config.ts`) allows, skipping those
+  already down, and answers `done: false` when some are left; the console calls again
+  until it is done, and reports a share it could not write instead of stopping. Lifting it
   gives the token back and leaves the shares down, each restored on its own. What it cannot
   stop is a new anonymous account, which costs one request; that is the rate limits' job.
 - **A place to report.** `ABUSE_EMAIL`, when set, is linked from the landing page, from the

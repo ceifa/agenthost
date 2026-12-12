@@ -6,17 +6,20 @@ import { handlePublish } from "../src/publish";
 import { getMeta, getUser } from "../src/storage";
 import { sha256Hex } from "../src/ids";
 import { llmsTxt } from "../src/llms";
+import { SUSPEND_MAX_OPS } from "../src/config";
 import type { Env } from "../src/env";
 import { testBucket } from "./test-bucket";
 
 afterEach(() => vi.unstubAllGlobals());
+
+const share = { generation: 1, public: true, accessKey: "key", bytes: 2, fileCount: 1, createdAt: 0, lastDeployAt: 0 };
 
 async function fixture() {
   const f = testBucket();
   f.json("_users/mallory", { tokenHash: await sha256Hex("owner"), plan: "free", createdAt: 0 });
   f.json("_users/alice", { tokenHash: await sha256Hex("owner"), plan: "free", createdAt: 0 });
   for (const id of ["phish", "kit"]) {
-    f.json(`_sites/mallory/${id}`, { generation: 1, public: true, accessKey: "key", bytes: 2, fileCount: 1, createdAt: 0, lastDeployAt: 0 });
+    f.json(`_sites/mallory/${id}`, share);
     f.records.set(`sites/mallory/${id}/index.html`, { body: "hi" });
   }
   f.json("_sites/alice/docs", { generation: 1, public: false, accessKey: "key", bytes: 2, fileCount: 1, createdAt: 0, lastDeployAt: 0 });
@@ -45,6 +48,22 @@ describe("a takedown", () => {
     expect((await getMeta(f.bucket, "mallory", "phish"))!.tombstone).toBe(true);
   });
 
+  it("drops the share's pending uploads, so a full record cannot refuse it", async () => {
+    const f = await fixture();
+    for (const id of ["phish", "kit"]) {
+      f.json(`_sites/mallory/${id}`, { ...share, pending: { [`${"x".repeat(500)}.bin`]: { bytes: 1, expiresAt: Date.now() + 60_000 } } });
+      f.records.set(`sites/mallory/${id}/${"x".repeat(500)}.bin`, { body: "x" });
+    }
+    expect((await f.admin("takedown", { username: "mallory", siteId: "phish" })).status).toBe(200);
+    expect(await (await f.admin("suspend", { username: "mallory" })).json()).toMatchObject({ takenDown: 1, failed: [] });
+    for (const id of ["phish", "kit"]) {
+      const meta = (await getMeta(f.bucket, "mallory", id))!;
+      expect(meta.tombstone).toBe(true);
+      expect(meta.pending).toBeUndefined();
+      expect(f.records.has(`sites/mallory/${id}/${"x".repeat(500)}.bin`)).toBe(false);
+    }
+  });
+
   it("leaves other shares deletable", async () => {
     const f = await fixture();
     expect((await f.owner("DELETE", "/shares/kit")).status).toBe(200);
@@ -56,7 +75,7 @@ describe("a suspension", () => {
   it("takes down every share of the account and refuses its token everywhere", async () => {
     const f = await fixture();
     const res = await f.admin("suspend", { username: "mallory" });
-    expect(await res.json()).toEqual({ ok: true, username: "mallory", suspended: true, takenDown: 2 });
+    expect(await res.json()).toEqual({ ok: true, username: "mallory", suspended: true, takenDown: 2, failed: [], done: true });
     expect((await getUser(f.bucket, "mallory"))!.suspended).toBe(true);
     for (const id of ["phish", "kit"]) expect((await getMeta(f.bucket, "mallory", id))!.tombstone).toBe(true);
 
@@ -73,6 +92,36 @@ describe("a suspension", () => {
       expect(await refused.json()).toEqual({ error: "account suspended" });
     }
     expect(f.records.has("_sites/mallory/next")).toBe(false);
+  });
+
+  it("takes down a large account over several calls, each within its budget, skipping shares already down", async () => {
+    const f = await fixture();
+    for (let i = 0; i < 25; i++) f.json(`_sites/mallory/s${String(i).padStart(2, "0")}`, share);
+    let takenDown = 0;
+    let calls = 0;
+    for (let done = false; !done; calls++) {
+      vi.clearAllMocks();
+      const res = await (await f.admin("suspend", { username: "mallory" })).json<{ takenDown: number; done: boolean }>();
+      expect(f.head.mock.calls.length + f.put.mock.calls.length + f.list.mock.calls.length + f.del.mock.calls.length).toBeLessThanOrEqual(SUSPEND_MAX_OPS);
+      expect(res.takenDown).toBeGreaterThan(0);
+      takenDown += res.takenDown;
+      done = res.done;
+    }
+    expect(calls).toBeGreaterThan(1);
+    expect(takenDown).toBe(27);
+    for (const key of f.records.keys()) if (key.startsWith("_sites/mallory/")) expect((await getMeta(f.bucket, "mallory", key.slice(15)))!.tombstone, key).toBe(true);
+  });
+
+  it("carries on past a share it cannot write, and names it", async () => {
+    const f = await fixture();
+    const put = f.put.getMockImplementation()!;
+    f.put.mockImplementation(async (key: string, ...rest: unknown[]) => {
+      if (key === "_sites/mallory/kit") throw new Error("metadata too large");
+      return (put as (...a: unknown[]) => unknown)(key, ...rest) as never;
+    });
+    expect(await (await f.admin("suspend", { username: "mallory" })).json()).toMatchObject({ takenDown: 1, failed: ["kit"], done: true });
+    expect((await getMeta(f.bucket, "mallory", "phish"))!.tombstone).toBe(true);
+    expect((await getUser(f.bucket, "mallory"))!.suspended).toBe(true);
   });
 
   it("does not touch other accounts", async () => {
