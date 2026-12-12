@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { apexApp } from "../src/apex";
 import { handleAdmin } from "../src/admin";
 import { getMeta, getUser } from "../src/storage";
@@ -28,6 +28,32 @@ describe("owner token", () => {
   ])("refuses a token with %s", async (_, token, status) => {
     const f = await fixture();
     expect((await f.call("GET", "/shares/docs", undefined, token)).status).toBe(status);
+  });
+
+  // Regression: only publish and prepare were throttled, so one token could loop
+  // LISTs and record writes from as many addresses as it had.
+  it("is throttled per account on every owner call, before any write", async () => {
+    const f = await fixture();
+    const limit = vi.fn(async (_: { key: string }) => ({ success: false }));
+    (f.env as { OWNER_LIMITER: unknown }).OWNER_LIMITER = { limit };
+    for (const [method, path, body] of [
+      ["GET", "/shares", undefined],
+      ["PATCH", "/shares/docs", { public: true }],
+      ["POST", "/shares/docs/key", undefined],
+      ["DELETE", "/shares/docs/files/index.html", undefined],
+      ["PATCH", "/account", { email: "me@x.com" }],
+      ["POST", "/shares/docs/uploads/complete/a.mp4", undefined],
+    ] as const) {
+      const res = await f.call(method, path, body);
+      expect(res.status, `${method} ${path}`).toBe(429);
+      expect(await res.json()).toEqual({ error: "rate limit exceeded — slow down and retry shortly" });
+    }
+    expect(limit.mock.calls.every(([arg]) => arg.key === "alice")).toBe(true);
+    expect(f.put).not.toHaveBeenCalled();
+    expect(f.list).not.toHaveBeenCalled();
+    expect(f.del).not.toHaveBeenCalled();
+    expect((await f.call("GET", "/shares", undefined, "alice.nope")).status).toBe(403);
+    expect(limit).toHaveBeenCalledTimes(6);
   });
 });
 
