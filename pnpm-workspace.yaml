@@ -9,3 +9,7 @@ allowBuilds:
   sharp: true
   "@cloudflare/workerd-darwin-arm64": true
   "@cloudflare/workerd-darwin-64": true
+
+overrides:
+  # svgo (via astro) still pins css-what 7; 8.1.0 fixes GHSA-2xp8-p559-r942 and GHSA-9j36-46c5-8qff.
+  "css-what@<8.1.0": "^8.1.0"
