@@ -765,7 +765,9 @@ Uploads reserved more than a day ago and never completed are deleted, with whate
 landed at their path, on every plan. A free account whose `createdAt` is older than 90 days
 and has no share left after the pass loses its `_users/{username}` record too; its owner
 token then gets a 403 and the agent starts a new account. The 90-day floor keeps a
-brand-new account mid-first-publish safe.
+brand-new account mid-first-publish safe. A taken-down share past retention loses its
+files and visit but keeps its record, so the address stays taken (§9 Abuse) and the
+account is never judged empty.
 
 **The sweep reads three flat listings, not one per account.** `_users/`, `_sites/` and
 `_visits/` each come back a thousand rows per LIST, in key order, which groups the last two
@@ -781,9 +783,11 @@ or by an account whose record is gone, is left alone and counted as `unowned` in
 platform's subrequest and cron limits). When it runs out the sweep stops between shares
 and reports `complete: false`. There is no checkpoint: what a run deleted is gone, so the
 next one pays for the listing again and carries on from there. Deletions are idempotent
-and logged with a bounded sample plus full counts. The cron handler awaits the sweep and
-rethrows a failure, so the invocation is recorded as failed where the dashboard and a
-Cloudflare notification can see it.
+and logged with a bounded sample plus full counts. A share whose delete or write fails (a
+record kept busy, an R2 error) is logged, counted in `errors` and left for the next night,
+and the run goes on: one account must not stop the sweep for every account after it. The
+cron handler awaits the sweep and rethrows a failure of the run itself, so the invocation
+is recorded as failed where the dashboard and a Cloudflare notification can see it.
 
 **Files no record points at.** A publish writes its files before its share record, so a
 first publish that fails or is cut off leaves files under `sites/` that nothing names; so
@@ -806,7 +810,8 @@ Public-by-default publishing means day-one abuse risk. Controls, **no Durable Ob
 - **Takedown** in the admin (§8): the share serves 410. It holds against its owner: a
   publish keeps it (the record is updated, never replaced, §4), and the owner can't delete
   a taken-down share, because deleting the record would delete the takedown and free the
-  address for the next PUT. The sweep still removes it when its retention runs out.
+  address for the next PUT. For the same reason the sweep, once its retention runs out,
+  deletes its files but keeps the record.
 - **Suspension** in the admin: a takedown stops one address, and the same token would
   publish the next. Suspending sets `suspended` on the account and takes down every share
   it has; the owner API then answers every call with 403 `account suspended`. Lifting it
