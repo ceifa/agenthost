@@ -94,7 +94,7 @@ export function generateOwnerToken(): string {
   return base64url(buf);
 }
 
-function base64url(bytes: Uint8Array): string {
+export function base64url(bytes: Uint8Array): string {
   let bin = "";
   for (const b of bytes) bin += String.fromCharCode(b);
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -102,9 +102,10 @@ function base64url(bytes: Uint8Array): string {
 
 export async function sha256Hex(input: string): Promise<string> {
   const data = new TextEncoder().encode(input);
-  const digest = await crypto.subtle.digest("SHA-256", data);
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", data)));
 }
+
+export const toHex = (bytes: Uint8Array) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 
 // Constant-time compare to avoid leaking hash bytes via timing.
 export function timingSafeEqual(a: string, b: string): boolean {
@@ -127,10 +128,6 @@ export const shareUrl = (host: string, key?: string | null) => `https://${host}/
 
 // Share files are stored under decoded paths; every URL to one re-encodes each segment.
 export const encodePath = (path: string) => path.split("/").map(encodeURIComponent).join("/");
-
-// The link to hand a human: keyed unless the share is public.
-export const metaUrl = (host: string, meta: { public: boolean; accessKey?: string }) =>
-  shareUrl(host, meta.public ? null : meta.accessKey);
 
 // The first 64 bits of an IPv6 address, or null if it doesn't parse as one.
 function ipv6Network(ip: string): string | null {

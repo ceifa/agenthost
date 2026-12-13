@@ -46,10 +46,14 @@ Both answer:
 ### Uploads
 
 1. `POST /shares/{id}/uploads/prepare/media/demo.mp4` with `{"bytes": <exact size>}`. An optional `"contentType"` overrides the type of the extension; the `PUT` must then send it as `content-type`. Returns `uploadUrl`, `uploadHeaders`, `uploadExpiresIn` and the share's `url`.
-2. `PUT` the file to `uploadUrl` within `uploadExpiresIn` seconds.
+2. `PUT` the file to `uploadUrl` within `uploadExpiresIn` seconds, sending every header in `uploadHeaders`. They are signed: storage refuses the file without them. The three `x-amz-server-side-encryption-customer-*` ones encrypt it under a key that opens this one file only.
 3. `POST /shares/{id}/uploads/complete/media/demo.mp4`, no body. Returns `{ url, id, path, bytes, fileCount }`.
 
 The reserved bytes count against the account until completed. A size mismatch deletes the upload; one never completed is discarded after a day. A `PUT` that replaces the share leaves uploads in flight alone.
+
+## Encryption
+
+Every file is stored encrypted under a key derived from the share's access key, which its links carry, and a secret only the server holds. Storage alone opens nothing: the share's record keeps no key in the clear, only a copy sealed for your account, which `GET /shares/{id}` opens to hand the link back. A public share keeps its key in its record while it is public.
 
 ## Reading a share
 
@@ -69,10 +73,10 @@ JSON `{ "error": "<message>" }`:
 | 401 | Missing or malformed `Authorization`. |
 | 403 | Wrong owner token, a suspended account, or deleting a share that was taken down. |
 | 404 | No such share, file or pending upload. |
-| 409 | Completing an upload whose file never arrived. |
+| 409 | Completing an upload whose file never arrived, or two publishes creating the same share at once (publish again). |
 | 413 | Out of account storage, over 1000 files, a file over 5 GB, or too many uploads pending on one share. |
 | 429 | Rate limited. Back off and retry. |
-| 503 | This server has large-file uploads switched off. |
+| 503 | This server has large-file uploads or encryption switched off. |
 
 ## Limits
 

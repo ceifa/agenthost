@@ -5,17 +5,19 @@
 import { Hono } from "hono";
 import type { Env } from "./env";
 import { handlePublish, routeFilePath, safePath } from "./publish";
-import { ownedShare, readJson, requireOwner, type AppContext } from "./auth";
+import { ownedShare, readJson, requireOwner, type AppContext, type OwnerCtx } from "./auth";
 import { countShare, deleteSite, listSitesPage, siteFileKey, updateMeta, updateUser, RecordBusyError, type SiteMeta } from "./storage";
-import { generateAccessKey, metaUrl, siteHost } from "./ids";
+import { generateAccessKey, shareUrl, siteHost } from "./ids";
+import { keyFields, ownerAccessKey, rootOf, withoutKeys } from "./crypto";
 import { llmsTxt } from "./llms";
 import { skillFile } from "./skill";
 import { completeUpload, createUpload } from "./uploads";
 
-function describe(c: AppContext, username: string, id: string, meta: SiteMeta) {
+async function describe(c: AppContext, owner: OwnerCtx, id: string, meta: SiteMeta) {
+  const key = meta.public ? null : await ownerAccessKey(c.env, id, meta, owner.user.tokenHash);
   return {
     id,
-    url: metaUrl(siteHost(username, id, c.env.APEX_HOST), meta),
+    url: shareUrl(siteHost(owner.username, id, c.env.APEX_HOST), key),
     public: meta.public,
     bytes: meta.bytes,
     fileCount: meta.fileCount,
@@ -51,7 +53,7 @@ app.get("/shares", async (c) => {
   if (owner instanceof Response) return owner;
   const page = await listSitesPage(c.env.SITES, owner.username, c.req.query("cursor"));
   return c.json({
-    shares: page.items.map(({ siteId, meta }) => describe(c, owner.username, siteId, meta)),
+    shares: await Promise.all(page.items.map(({ siteId, meta }) => describe(c, owner, siteId, meta))),
     cursor: page.cursor ?? null,
   });
 });
@@ -59,7 +61,7 @@ app.get("/shares", async (c) => {
 app.get("/shares/:id", async (c) => {
   const share = await ownedShare(c);
   if (share instanceof Response) return share;
-  return c.json(describe(c, share.owner.username, share.id, share.meta));
+  return c.json(await describe(c, share.owner, share.id, share.meta));
 });
 
 app.patch("/shares/:id", async (c) => {
@@ -67,23 +69,33 @@ app.patch("/shares/:id", async (c) => {
   if (share instanceof Response) return share;
   const value = (await readJson(c))?.public;
   if (typeof value !== "boolean") return c.json({ error: "JSON body {\"public\": true|false} required" }, 400);
-  const meta = await updateMeta(c.env.SITES, share.owner.username, share.id, current => current && { ...current, public: value });
+  const { owner, id } = share;
+  const meta = await updateMeta(c.env.SITES, owner.username, id, async current => {
+    if (!current) return null;
+    // Everyone reads a public share, so its key sits in the record while it is.
+    const { openKey: _, ...rest } = current;
+    if (!value) return { ...rest, public: false };
+    return { ...rest, public: true, openKey: await ownerAccessKey(c.env, id, current, owner.user.tokenHash) };
+  });
   if (!meta) return c.json({ error: "share not found" }, 404);
-  return c.json(describe(c, share.owner.username, share.id, meta));
+  return c.json(await describe(c, owner, id, meta));
 });
 
 // Rotating the key invalidates existing share links and makes the share private.
 app.post("/shares/:id/key", async (c) => {
   const share = await ownedShare(c);
   if (share instanceof Response) return share;
+  const { owner, id } = share;
   const accessKey = generateAccessKey();
-  const meta = await updateMeta(c.env.SITES, share.owner.username, share.id, current => {
+  const meta = await updateMeta(c.env.SITES, owner.username, id, async current => {
     if (!current) return null;
-    const { keyHash: _, ...rest } = current;
-    return { ...rest, accessKey, public: false };
+    // The files stay encrypted under the root key, now sealed under the new
+    // key: old links stop opening it, and nothing is rewritten.
+    const root = await rootOf(c.env, id, current, await ownerAccessKey(c.env, id, current, owner.user.tokenHash));
+    return { ...withoutKeys(current), ...await keyFields(c.env, id, owner.user.tokenHash, accessKey, root), public: false };
   });
   if (!meta) return c.json({ error: "share not found" }, 404);
-  return c.json(describe(c, share.owner.username, share.id, meta));
+  return c.json(await describe(c, owner, id, meta));
 });
 
 app.delete("/shares/:id", async (c) => {
@@ -114,7 +126,7 @@ app.delete("/shares/:id/files/*", async (c) => {
     ...(await countShare(c.env.SITES, owner.username, id, current)),
   });
   if (!next) return c.json({ error: "share not found" }, 404);
-  return c.json(describe(c, owner.username, id, next));
+  return c.json(await describe(c, owner, id, next));
 });
 
 // Attach an unverified recovery/abuse email to the account.

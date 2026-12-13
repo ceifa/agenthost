@@ -110,7 +110,7 @@ author meant.
 
 ```
 sites/{username}/{siteId}/{path}        # a share's files, OVERWRITTEN IN PLACE (no history)
-_sites/{username}/{siteId}             # { generation, createdAt, lastDeployAt, bytes, fileCount, accessKey, public, tombstone?, pending? }
+_sites/{username}/{siteId}             # { generation, createdAt, lastDeployAt, bytes, fileCount, keyCheck, ownerKey, rootKey?, openKey?, public, tombstone?, pending? } (§6.8)
 _visits/{username}/{siteId}            # empty; its upload time is the last visit (§9)
 _users/{username}                       # JSON, see below
 ```
@@ -203,7 +203,7 @@ to an existing account now goes through `updateUser`, the same conditional loop;
 account was suspended or its token replaced meanwhile. `putUser` only mints new accounts.
 
 The publish commits its own `generation`, `bytes` and `fileCount` on top of whatever the
-record holds at that moment, so access state (`accessKey`, `public`, `tombstone`) and
+record holds at that moment, so access state (the key fields, `public`, `tombstone`) and
 `pending` reservations always come from the latest version. What stays non-atomic is the
 file tree itself: two publishes to one share at once still interleave their files (§4's
 accepted trade-off), and the quota is still summed from records without a lock.
@@ -281,9 +281,12 @@ tar cf - -C ./dist . | curl -s -X PUT --data-binary @- https://agenthost.page/sh
 5. **Delete orphans** (replace only): files in the step-3 listing this publish didn't
    write. Paths with an upload in flight are left alone.
 6. **Commit `_sites/{username}/{siteId}`** `{ generation: previous + 1, createdAt (preserve),
-   lastDeployAt: now, bytes, fileCount, accessKey, public, tombstone?, pending? }`. The
-   first write of a share mints the access key (`public: false`); later writes preserve key
-   and visibility so links keep working. `lastDeployAt` is what the retention sweep reads.
+   lastDeployAt: now, bytes, fileCount, key fields (§6.8), public, tombstone?, pending? }`.
+   The first write of a share mints the access key (`public: false`), before step 4, since
+   the files are encrypted under it as they stream; later writes preserve key and
+   visibility so links keep working. Two publishes creating the same share at once mint
+   two keys: the one that commits second answers 409 and has to publish again, because its
+   files are encrypted under a key the record doesn't have. `lastDeployAt` is what the retention sweep reads.
    The write is conditional on the version of the record read in step 3 (or on there being
    none, for a new account), so the usual commit is one PUT with no read before it; if
    the record changed while the body streamed, the conditional write fails and the commit
@@ -319,8 +322,10 @@ tar cf - -C ./dist . | curl -s -X PUT --data-binary @- https://agenthost.page/sh
    per-file cap and the share/account budget — a file already at `path` is replaced, so its
    size is credited back — records `pending[path] = {bytes, expiresAt}` on the share record
    (creating the share if new), and returns a 15-minute presigned PUT for the file's final
-   key. Only `Content-Length` is signed, plus `Content-Type` when forced: `curl -T` sends the
-   length, so the usual caller copies no header.
+   key. `Content-Length` is signed, `Content-Type` when forced, and the three SSE-C headers
+   carrying the file's key (§6.8): R2 refuses the PUT unless it sends exactly that key, so
+   the caller copies them from `uploadHeaders`. That key opens this one file, so it costs
+   nothing when it lands in an agent's logs.
 2. The caller PUTs the payload **directly to `<account>.r2.cloudflarestorage.com`**. No bytes
    cross the Worker. The signed length keeps the URL from exceeding the reservation; the URL
    is scoped to one key.
@@ -379,9 +384,9 @@ Worker on `*.agenthost.page/*`, `run_worker_first` enabled:
    - **Every committed record is written to the location that committed it**
      (`updateMeta`), and a delete removes it (`deleteSite`), so whoever made a change
      sees it at once from where they made it.
-   - **No key is cached.** The copy holds the key's SHA-256 (the gate accepts a hash,
-     as it does for keys minted before keys were stored), and HTML validators hash the
-     key, so a copy and a fresh read agree on them.
+   - **No key is cached.** The record holds none (§6.8), only `keyCheck`, which HTML
+     validators use too, so a copy and a fresh read agree on them. A public share's
+     `openKey` is cached with it, as it is no secret while the share is public.
    - **Renewed before it lapses.** A request served from a copy older than half the TTL
      reads the record in the background, so a share in steady use never waits on R2.
    No Cache API purge is involved: `cache.delete` reaches only the local location, which
@@ -500,17 +505,14 @@ Every share is **private by default**, gated by a per-share **access key** (the
 "password"). Only the apex (landing, `/llms.txt`, the API, `/admin`) is public.
 
 **Key model.** A share's first write generates its access key — a **medium alphanumeric
-code (~8–10 chars)**, typeable in the prompt and short enough for a URL — and every response
+code (10 chars)**, typeable in the prompt and short enough for a URL — and every response
 returns a ready-made **share URL**: `https://{username}-{siteId}.agenthost.page/?k=<key>`.
 The key **persists across writes** (shared links keep working). The owner can **rotate** it
 (invalidates old links) or set `public: true` to drop the gate entirely.
 
-The key is **stored as is**, not hashed. A hash protected nothing: anyone able to read the
-record can read the files it guards, and the key exists to travel in URLs. Storing it lets
-every response (and `GET /shares/{id}`) hand the link back, where the hash made agents
-keep the first publish's link or rotate. The owner token, which does guard writes, stays
-hashed. Records written before this kept only `keyHash`; the gate still accepts those, and
-rotating replaces the hash with a stored key.
+The key is not stored in the clear: it is half of what decrypts the share (§6.8). The
+record keeps a copy sealed for its owner, which is how every response (and
+`GET /shares/{id}`) still hands the link back.
 
 **Authorization — runs before §6 serve:**
 1. **Valid auth cookie** for this site → authorized, serve.
@@ -708,6 +710,72 @@ build step on the agent's side.
 
 ---
 
+## 6.8 Encryption at rest
+
+Before this, the access key was a gate: the record kept it in clear next to files in
+clear, so anything that could read the bucket (the S3 key the Worker signs uploads with,
+the dashboard, a bug in the admin) read every share. Now the key is what decrypts it, and
+the bucket alone keeps nothing that does.
+
+**R2 does the encryption (SSE-C).** Every share file is written and read with an SSE-C
+key: R2 encrypts with AES-256, keeps only the key's MD5, and refuses a read without the
+right key. Measured from GIG on a 100 KB object: p50 138 ms with SSE-C or without, so the
+serve path keeps every budget of §6; ranges, conditional GETs, conditional and streamed
+puts work unchanged. Encrypting in the Worker (AES-GCM in chunks) was rejected: CPU per
+byte, seconds for a 5 GB video, and a chunk format that breaks the Cache API's own range
+handling.
+
+**Keys** (`crypto.ts`). Every derivation is HMAC-SHA256 keyed by `ENCRYPTION_PEPPER`, a
+Worker secret, over a labelled message:
+
+| | From | Kept |
+|---|---|---|
+| `keyCheck` | current access key | in the record; recognises the key, useless without the pepper |
+| DEK | root key (the share's first access key) | nowhere |
+| file key | DEK + path in the share | nowhere; R2 keeps its MD5 |
+| cache tag | current access key | nowhere; a segment of the share's cache keys |
+| `ownerKey` | current key sealed (AES-GCM) under pepper + the owner token's hash | in the record |
+| `rootKey` | root key sealed under the current key | in the record, after a rotation |
+| `openKey` | current key in clear | in the record, while public |
+
+- **Two halves.** A link's key has 50 bits: enough against online guessing, which is rate
+  limited, but not against an offline search. The pepper is what keeps a bucket dump from
+  being one, since no guess can be tested without it. A longer key was rejected for the
+  links it would make. Bucket and pepper together open everything: `ownerKey` is sealed
+  under the token's hash, which the account record keeps, so the server can hand the link
+  back from any owner call. Sealing it under the token's secret instead would have left
+  that pair a 50-bit search per share, but then a share written before encryption, whose
+  owner's secret the migration never saw, could not have been sealed for its owner.
+- **Rotation is one record write.** The DEK comes from the root key, so no file moves; the
+  new key seals the root (`rootKey`) and old links stop at the gate. That revokes access,
+  not the cryptography: an old key plus a bucket dump still opens the files.
+- **The head start of §6 survives.** A request carrying a key derives the DEK and the cache
+  tag on the spot and starts reading before the record answers. Only a rotated share opened
+  where no hint holds its record waits for it, to open `rootKey`. A junk key taken on trust
+  buys nothing from R2, which refuses the read.
+- **The cache is addressed by the key.** A share's entries (bodies, routes, the
+  docs index) sit under its cache tag, so a request without the key can't reach them
+  whatever the code in front of the cache gets wrong. The cache still holds plaintext, as
+  the Worker does while it serves: Cloudflare's runtime is inside the trust boundary either
+  way, since TLS ends there.
+- **One key per file.** A presigned upload hands its SSE-C key to the client, which logs it;
+  derived from the path, that key opens only the file the client already had.
+- **The operator can recover a share.** The Worker opens `ownerKey` with what the bucket
+  holds, so a lost owner token loses nothing for good, and the admin can rename an account
+  (§7), which copies every file under its key.
+- **What it does not hide.** The Worker sees the key on every request and the content it
+  serves, so a malicious deploy or a compromised Cloudflare account reads whatever is opened
+  from then on. File names, sizes, counts and times stay in clear, and the share id is in
+  the hostname. Workers Logs drop query strings (`redact_query_string`), or every `?k` would
+  sit there.
+
+**Shares from before encryption** were encrypted in one pass when this shipped, by a
+script outside the repo: files in place with R2 CopyObject, then the record. The Worker
+reads no other kind of record. A share that had kept only its key's hash, whose key
+nobody had, got a new one, and its owner the new link from `GET /shares/{id}`.
+
+---
+
 ## 7. Ownership, claim & tiers
 
 Three tiers, friction-zero default, founder-gated upgrades:
@@ -730,9 +798,11 @@ Three tiers, friction-zero default, founder-gated upgrades:
   `{newname}.{secret}`. The customer's URLs change anyway, so they have to be told either way;
   an alias record for the old name was rejected as permanent machinery for a rare,
   operator-driven event. Rename first suspends the old name, so no publish under it
-  starts once the copy has begun; one already streaming can still land a share there. It then copies every file
-  through the Worker: no CPU and no duration limit, but a GET and a PUT per object, so on
-  Workers Free (50 subrequests) it fails past about twenty objects and is not resumable.
+  starts once the copy has begun; one already streaming can still land a share there. It
+  then copies every file with R2's CopyObject under the key it was written with (the key
+  comes from the path inside the share, not the account), and the records as a GET and a
+  PUT through the Worker. A failure deletes the copies and lifts the suspension, so it can
+  be run again; on Workers Free (50 subrequests) it fails past a few dozen objects.
 
 ---
 
@@ -748,7 +818,7 @@ A thin, founder-operated surface — **not** a multi-user dashboard.
   (`Cf-Access-Jwt-Assertion`) as defense-in-depth — no hand-rolled auth.
 - **Operations** (all behind Access): list users/shares (`R2.list` on `_users/` and
   `_sites/{username}/`), set `plan`, rename a username, take down an abusive share, and
-  suspend an account. Each is a JSON edit in R2.
+  suspend an account. Each is a JSON edit in R2, but for the rename, which copies files.
 - Scales fine on `R2.list` at low volume; D1 can back the admin later if listing grows —
   additive, never touches the hot path.
 

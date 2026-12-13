@@ -79,6 +79,21 @@ pnpm wrangler secret put R2_SECRET_ACCESS_KEY
 
 `R2_ACCOUNT_ID` and `R2_BUCKET_NAME` follow `CLOUDFLARE_ACCOUNT_ID` and the bucket from step 1. Account ID and bucket name are public identifiers; only the access key and secret are sensitive. The Worker uses them to sign upload URLs but never receives those bodies. No public-bucket setting is required.
 
+### Encryption pepper
+
+Every share is stored encrypted (R2 SSE-C). Each file's key is derived from the
+share's access key, which only travels in its links, and from `ENCRYPTION_PEPPER`, a
+secret only the Worker holds. Neither half alone opens anything. Without the pepper the
+Worker publishes nothing.
+
+```bash
+openssl rand -hex 32 | pnpm wrangler secret put ENCRYPTION_PEPPER
+```
+
+Keep a copy somewhere other than Cloudflare before the first publish. It can't be
+recovered or changed: lose it, or set another value, and no share opens again, for
+you or for anyone holding its link.
+
 ## 4. Admin auth (Cloudflare Access)
 
 The admin console lives on `admin.example.com` and is protected by Cloudflare
@@ -161,12 +176,16 @@ publish → serve loop runs offline against a fixture directory.
 | `R2_ACCOUNT_ID` | from `CLOUDFLARE_ACCOUNT_ID` | uploads | Public account identifier used in the R2 S3 endpoint. |
 | `R2_BUCKET_NAME` | `deploy.env` | uploads | Bucket holding every share (default `agenthost-sites`). |
 | `ABUSE_EMAIL` | `deploy.env` | no | Mailbox behind the "Report abuse" links; unset hides them. |
-| `R2_ACCESS_KEY_ID` | secret | uploads | Bucket-scoped S3 access key used only to sign URLs. |
-| `R2_SECRET_ACCESS_KEY` | secret | uploads | Bucket-scoped S3 secret used only to sign URLs. |
+| `ENCRYPTION_PEPPER` | secret | yes | 32 random bytes as hex; half of every share's encryption key. Never change it. |
+| `R2_ACCESS_KEY_ID` | secret | uploads | Bucket-scoped S3 access key used to sign upload URLs and to copy files in R2. |
+| `R2_SECRET_ACCESS_KEY` | secret | uploads | Bucket-scoped S3 secret used to sign upload URLs and to copy files in R2. |
 | `ALLOWED_ADMIN_EMAIL` | secret (`wrangler secret put`) | admin only | Email allowed into the admin. |
 | `ACCESS_TEAM_DOMAIN` | secret (`wrangler secret put`) | admin only | Zero Trust team name. |
 | `ACCESS_AUD` | secret (`wrangler secret put`) | admin only | Access Application AUD tag. |
 | `DEV_MODE` | `.dev.vars` | local dev | `1` bypasses Access + enables `?__host=`. |
+
+Local R2 (`wrangler dev`) ignores SSE-C, so a local instance stores files in clear even
+with a pepper set; it still needs one to publish.
 
 Tunable limits/quotas (account storage, retention, files per share, etc.) live in
 `worker/src/config.ts`.
@@ -181,7 +200,9 @@ sweep to clear only a dozen shares a night.
 Small JSON control records (`_users/`, `_sites/`) live in
 R2 `customMetadata.json`; inspection tools must read custom metadata, not the body, which
 holds only a random version stamp (it gives each write its own etag for conditional puts). The Worker no longer reads the older layouts, so a bucket from before
-2026-10-18 needs its legacy records migrated before this Worker serves it.
+2026-10-18 needs its legacy records migrated before this Worker serves it. Nor does it
+read a share stored before encryption at rest (a record with no `keyCheck`): a bucket
+that has them needs them encrypted in one pass when this Worker is deployed.
 
 The shares API replaced `/publish` and the separate asset uploads. Objects under
 `assets/` and `_assets/` are no longer read and can be deleted. An owner token issued

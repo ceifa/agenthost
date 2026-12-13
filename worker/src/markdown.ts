@@ -3,7 +3,8 @@
 import { Marked, Renderer } from "marked";
 import { markdownShell, esc } from "./templates";
 import { highlightCode, languageName } from "./highlight";
-import { listAll, sitePrefix } from "./storage";
+import { cacheSpace, getFile, listAll, sitePrefix } from "./storage";
+import type { Sealed } from "./crypto";
 import type { Gen } from "./generation";
 import { encodePath } from "./ids";
 import type { Env } from "./env";
@@ -199,15 +200,16 @@ function renderPager(entries: NavEntry[], current: string): string {
   return `${prev ? link(prev, "prev") : "<span></span>"}${next ? link(next, "next") : ""}`;
 }
 
-async function loadSummaryNav(env: Env, username: string, siteId: string, files: string[]): Promise<NavEntry[] | null> {
+async function loadSummaryNav(env: Env, username: string, siteId: string, files: string[], sealed: Sealed): Promise<NavEntry[] | null> {
   const summaryFile = files.find(isSummary);
   if (!summaryFile) return null;
-  const obj = await env.SITES.get(sitePrefix(username, siteId) + summaryFile);
-  if (obj && obj.size > RENDER_LIMITS.documentChars * 4) {
+  const obj = await getFile(env.SITES, sitePrefix(username, siteId) + summaryFile, sealed);
+  if (!obj) return null;
+  if (obj.size > RENDER_LIMITS.documentChars * 4) {
     await obj.body.cancel();
     return null;
   }
-  return obj ? parseSummary(await readMarkdownSource(obj)) : null;
+  return parseSummary(await readMarkdownSource(obj));
 }
 
 // The site's .md listing + SUMMARY nav — loaded once per render and shareable
@@ -223,8 +225,8 @@ export interface LoadedDocIndex extends DocIndex {
 
 // Share the small navigation index across every page of this generation. The
 // full listing, when needed for a file homepage, stays local to this request.
-export async function loadDocIndexCached(env: Env, ctx: ExecutionContext, username: string, siteId: string, gen: Gen): Promise<LoadedDocIndex> {
-  const key = (g: number) => new Request(`https://as-doc-index.internal/${username}/${siteId}/g${g}/r${RENDER_VERSION}`);
+export async function loadDocIndexCached(env: Env, ctx: ExecutionContext, username: string, siteId: string, gen: Gen, sealed: Sealed): Promise<LoadedDocIndex> {
+  const key = (g: number) => new Request(`https://as-doc-index.internal/${cacheSpace(username, siteId, sealed.tag)}/g${g}/r${RENDER_VERSION}`);
   if (gen.guess !== null) {
     const hit = await caches.default.match(key(gen.guess));
     if (hit) {
@@ -237,7 +239,7 @@ export async function loadDocIndexCached(env: Env, ctx: ExecutionContext, userna
   const files = listing.map(o => o.key.slice(prefix.length))
     .filter(path => /\.md$/i.test(path) && !path.startsWith("_"))
     .sort();
-  const index = { files, nav: await loadSummaryNav(env, username, siteId, files) };
+  const index = { files, nav: await loadSummaryNav(env, username, siteId, files, sealed) };
   ctx.waitUntil(gen.confirmed.then(g => g === null ? undefined : caches.default.put(key(g), new Response(JSON.stringify(index), {
     headers: { "content-type": "application/json", "cache-control": "public, max-age=31536000, immutable" },
   }))).catch(() => {}));

@@ -105,11 +105,9 @@ export async function checkAccessKey(
   env: Env,
   // throttle: false when a fresh record will be asked before this refusal is final.
   // cookieNames: the one a login sets first, then older names still accepted.
-  gate: { accessKey?: string; keyHash?: string; label: string; cookieNames: string[]; limiterKey: string; throttle?: boolean },
+  gate: { matches: (key: string) => Promise<boolean>; label: string; cookieNames: string[]; limiterKey: string; throttle?: boolean },
 ): Promise<string | KeyLogin | Response> {
-  const matches = async (key: string) => gate.accessKey !== undefined
-    ? timingSafeEqual(key, gate.accessKey)
-    : timingSafeEqual(await sha256Hex(key), gate.keyHash ?? "");
+  const { matches } = gate;
   for (const cookie of getCookies(req, gate.cookieNames)) {
     if (await matches(cookie)) return cookie;
   }

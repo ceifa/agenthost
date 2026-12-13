@@ -51,7 +51,7 @@ GET /shares/myblog returns the url again at any time.
 ## Large files (over ~100 MB, or any file you'd rather not stream through agenthost)
 1. POST https://${apexHost}/shares/<id>/uploads/prepare/demo.mp4  {"bytes":<exact size>}
    → uploadUrl, uploadHeaders, url
-2. curl -T demo.mp4 '<uploadUrl>'   (within 15 min)
+2. curl -T demo.mp4 -H '<each uploadHeaders entry but content-length>' '<uploadUrl>'   (within 15 min)
 3. POST https://${apexHost}/shares/<id>/uploads/complete/demo.mp4  (no body)
 Steps 1 and 3 take the Authorization header. The file joins the share at /demo.mp4.
 
@@ -63,6 +63,7 @@ Steps 1 and 3 take the Authorization header. The file joins the share at /demo.m
 
 ## Notes
 - Shares are PRIVATE by default. Visitors of the url stay logged in via a cookie.
+- Files are stored encrypted; the key travels in the url.
 - Free accounts store ${size(free.perUser)} across all shares. Any share: up to ${MAX_FILES} files, ${size(MAX_FILE_BYTES)} per file.
 - Free shares are deleted after ${free.retentionDays} days without a visit. Hosted pages are noindex.
 - Visibility, key rotation, deletes: https://${apexHost}/skill/references/http-api.md

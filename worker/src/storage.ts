@@ -3,19 +3,21 @@
 // the publish→serve loop work without any other coordination primitive.
 
 import { forgetHint, writeHint } from "./generation";
+import { fileKey, type Sealed } from "./crypto";
 
 // A share: one tree of files on its own subdomain. Written only through
-// updateMeta, never as a plain put. The access key is stored as
-// is: it is meant to travel in URLs, and anyone who can read this record can
-// read the files it guards.
+// updateMeta, never as a plain put. It keeps no key that opens its files, only
+// seals of one (crypto.ts).
 export interface SiteMeta {
   generation: number;
   createdAt: number;
   lastDeployAt: number;
   bytes: number;
   fileCount: number;
-  accessKey?: string;
-  keyHash?: string; // sha256 of a key minted before keys were stored; gone on rotate
+  keyCheck: string; // recognises the current key
+  ownerKey: string; // the current key, sealed for the owner
+  rootKey?: string; // the key the files are encrypted under, sealed with the current one (after a rotation)
+  openKey?: string; // the current key in clear, only while the share is public
   public: boolean;
   tombstone?: boolean; // takedown marker → serve 410
   // Presigned uploads not yet completed, by path. Their bytes count against
@@ -40,6 +42,11 @@ export const userKey = (u: string) => `_users/${u}`;
 // the share record so a visit never races a publish's read-modify-write.
 export const visitKey = (u: string, s: string) => `_visits/${u}/${s}`;
 
+// Where a share's entries live in the edge caches: under a tag only its key
+// derives (crypto.ts cacheTag), so a request without the key
+// cannot address them, whatever the code in front of the cache gets wrong.
+export const cacheSpace = (username: string, siteId: string, tag: string) => `${username}/${siteId}/${tag}`;
+
 // The live-reload probe answers /_gen, so a published file there could never be served.
 export const RESERVED_FILE = (path: string) => path === "_gen";
 
@@ -63,6 +70,19 @@ async function putJson(b: R2Bucket, key: string, value: unknown, onlyIf?: R2Cond
     onlyIf,
   });
   return stored !== null;
+}
+
+// The SSE-C key of a share file, by its R2 key (`sites/{u}/{s}/{path}`). The
+// path within the share, not the R2 key, goes into it, so a rename that moves
+// the files keeps their keys.
+export function fileSsec(sealed: Sealed, key: string): Promise<string> {
+  return fileKey(sealed.dek, key.split("/").slice(3).join("/"));
+}
+
+export function getFile(b: R2Bucket, key: string, sealed: Sealed, options?: Omit<R2GetOptions, "onlyIf">): Promise<R2ObjectBody | null>;
+export function getFile(b: R2Bucket, key: string, sealed: Sealed, options?: R2GetOptions): Promise<R2ObjectBody | R2Object | null>;
+export async function getFile(b: R2Bucket, key: string, sealed: Sealed, options?: R2GetOptions): Promise<R2ObjectBody | R2Object | null> {
+  return b.get(key, { ...options, ssecKey: await fileSsec(sealed, key) });
 }
 
 export const getMeta = (b: R2Bucket, u: string, s: string) => getJson<SiteMeta>(b, metaKey(u, s));

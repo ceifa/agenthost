@@ -4,8 +4,9 @@
 
 import { LIMITS, MAX_FILE_BYTES, MAX_FILES, MAX_RECORD_BYTES, UPLOAD_EXPIRY_MS, UPLOAD_URL_TTL_SECONDS } from "./config";
 import { ownedShare, readJson, requireOwner, type AppContext } from "./auth";
-import { committedFiles, listAll, shareUsage, siteFileKey, sitePrefix, updateMeta, userUsage, RESERVED_FILE, type SiteMeta } from "./storage";
-import { clientIp, generateAccessKey, metaUrl, sanitizeSiteId, siteHost } from "./ids";
+import { committedFiles, fileSsec, listAll, shareUsage, siteFileKey, sitePrefix, updateMeta, userUsage, RESERVED_FILE, type SiteMeta } from "./storage";
+import { clientIp, generateAccessKey, sanitizeSiteId, shareUrl, siteHost } from "./ids";
+import { encryptionConfigured, EncryptionUnavailableError, keyFields, keyMd5, ownerAccessKey, ownerSealed, sealedForRoot, sseHeaders } from "./crypto";
 import { routeFilePath, safePath } from "./publish";
 import { signDirectUpload, type SignedUpload } from "./r2-signed";
 
@@ -23,6 +24,7 @@ export async function createUpload(c: AppContext): Promise<Response> {
   }
   const owner = await requireOwner(c);
   if (owner instanceof Response) return owner;
+  if (!encryptionConfigured(c.env)) return c.json({ error: new EncryptionUnavailableError().message }, 503);
   const id = sanitizeSiteId(c.req.param("id"));
   if (!id) return c.json({ error: "invalid share id" }, 400);
   const path = uploadPath(c);
@@ -42,18 +44,23 @@ export async function createUpload(c: AppContext): Promise<Response> {
 
   const limits = LIMITS[owner.user.plan];
   if (bytes > MAX_FILE_BYTES) return c.json({ error: `file is ${bytes} bytes; max is ${MAX_FILE_BYTES}` }, 413);
-  const key = siteFileKey(owner.username, id, path);
+  const fileKey = siteFileKey(owner.username, id, path);
   const [otherUsage, current] = await Promise.all([
     userUsage(c.env.SITES, owner.username, id),
-    c.env.SITES.head(key),
+    c.env.SITES.head(fileKey),
   ]);
   const now = Date.now();
   let upload: SignedUpload | undefined;
   let refusal: Response | undefined;
+  let key = "";
   const meta = await updateMeta(c.env.SITES, owner.username, id, async existing => {
+    const minted = existing ? null : generateAccessKey();
     const meta: SiteMeta = existing ?? {
-      generation: 0, createdAt: now, lastDeployAt: now, bytes: 0, fileCount: 0, accessKey: generateAccessKey(), public: false,
+      generation: 0, createdAt: now, lastDeployAt: now, bytes: 0, fileCount: 0, public: false,
+      ...await keyFields(c.env, id, owner.user.tokenHash, minted!, minted!),
     };
+    const opened = minted ? { key: minted, sealed: await sealedForRoot(c.env, id, minted) } : await ownerSealed(c.env, id, meta, owner.user.tokenHash);
+    key = opened.key;
     // The upload replaces whatever is at `path`: a committed file or an earlier
     // reservation for the same path.
     const pending = { ...meta.pending };
@@ -76,7 +83,10 @@ export async function createUpload(c: AppContext): Promise<Response> {
       return null;
     }
     try {
-      upload ??= await signDirectUpload(c.env, key, { bytes, contentType: contentType?.toLowerCase(), expiresIn: UPLOAD_URL_TTL_SECONDS });
+      const ssecKey = await fileSsec(opened.sealed, fileKey);
+      upload = await signDirectUpload(c.env, fileKey, {
+        bytes, contentType: contentType?.toLowerCase(), expiresIn: UPLOAD_URL_TTL_SECONDS, sse: sseHeaders(ssecKey),
+      });
     } catch (error) {
       refusal = c.json({ error: error instanceof Error ? error.message : "direct R2 uploads are not configured" }, 503);
       return null;
@@ -88,7 +98,7 @@ export async function createUpload(c: AppContext): Promise<Response> {
     uploadUrl: upload.url,
     uploadHeaders: upload.headers,
     uploadExpiresIn: upload.expiresIn,
-    url: metaUrl(siteHost(owner.username, id, c.env.APEX_HOST), meta),
+    url: shareUrl(siteHost(owner.username, id, c.env.APEX_HOST), meta.public ? null : key),
   });
 }
 
@@ -117,6 +127,14 @@ export async function completeUpload(c: AppContext): Promise<Response> {
     await updateMeta(c.env.SITES, owner.username, id, current => current && { ...current, pending: without(current) });
     return c.json({ error: `uploaded size is ${object.size}; expected ${reserved.bytes}; object deleted` }, 400);
   }
+  // The signature already holds R2 to the key it was signed with; this catches
+  // an object that reached the path any other way.
+  const ssecKey = await fileSsec((await ownerSealed(c.env, id, meta, owner.user.tokenHash)).sealed, key);
+  if (object.ssecKeyMd5 !== keyMd5(ssecKey)) {
+    await c.env.SITES.delete(key);
+    await updateMeta(c.env.SITES, owner.username, id, current => current && { ...current, pending: without(current) });
+    return c.json({ error: "the file was not uploaded with the headers it was signed with; object deleted" }, 400);
+  }
 
   const next = await updateMeta(c.env.SITES, owner.username, id, current => {
     if (!current) return null;
@@ -134,5 +152,6 @@ export async function completeUpload(c: AppContext): Promise<Response> {
     return next;
   });
   if (!next) return c.json({ error: "share not found" }, 404);
-  return c.json({ url: metaUrl(siteHost(owner.username, id, c.env.APEX_HOST), next), id, path, bytes: next.bytes, fileCount: next.fileCount });
+  const url = shareUrl(siteHost(owner.username, id, c.env.APEX_HOST), next.public ? null : await ownerAccessKey(c.env, id, next, owner.user.tokenHash));
+  return c.json({ url, id, path, bytes: next.bytes, fileCount: next.fileCount });
 }

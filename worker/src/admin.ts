@@ -7,7 +7,6 @@ import { Hono } from "hono";
 import type { Env } from "./env";
 import { isLocalDev, verifyAdmin, type AppContext } from "./auth";
 import {
-  listAll,
   listUsersPage,
   listSitesPage,
   deleteKeys,
@@ -16,14 +15,12 @@ import {
   updateUser,
   paginate,
   siteFileKey,
-  userSitesPrefix,
-  userKey,
-  mapBounded,
   owners,
   type SiteMeta,
 } from "./storage";
 import { isValidUsername } from "./ids";
 import { SUSPEND_MAX_OPS } from "./config";
+import { renameAccount } from "./rename";
 
 const api = new Hono<{ Bindings: Env }>();
 
@@ -105,25 +102,9 @@ api.post("/rename", async (c) => {
   if (!body) return c.json({ error: "from and to required" }, 400);
   const { from, to } = body;
   if (!isValidUsername(to)) return c.json({ error: "invalid target username" }, 400);
-  const user = await getUser(c.env.SITES, from);
-  if (!user) return c.json({ error: "unknown username" }, 404);
-  if (!await updateUser(c.env.SITES, to, current => current ? null : user)) return c.json({ error: "username taken" }, 409);
-  // The old name stops publishing before the copy lists it, so nothing lands
-  // under it after its files have moved.
-  await updateUser(c.env.SITES, from, current => current && { ...current, suspended: true });
-
-  const objs = await listAll(c.env.SITES, userSitesPrefix(from));
-  const flat = [...await listAll(c.env.SITES, `_sites/${from}/`), ...await listAll(c.env.SITES, `_visits/${from}/`)];
-  // Copy in bounded batches — sequential round trips would crawl on big accounts.
-  await mapBounded([...objs, ...flat], async (o) => {
-    const body = await c.env.SITES.get(o.key);
-    if (!body) return;
-    const [root] = o.key.split("/", 1);
-    const newKey = `${root}/${to}/${o.key.slice(`${root}/${from}/`.length)}`;
-    await c.env.SITES.put(newKey, body.body, { httpMetadata: body.httpMetadata, customMetadata: body.customMetadata });
-  });
-  await deleteKeys(c.env.SITES, [...objs, ...flat].map((o) => o.key));
-  await c.env.SITES.delete(userKey(from));
+  const outcome = await renameAccount(c.env, from, to);
+  if (outcome === "unknown") return c.json({ error: "unknown username" }, 404);
+  if (outcome === "taken") return c.json({ error: "username taken" }, 409);
   return c.json({ ok: true, from, to });
 });
 

@@ -12,17 +12,17 @@ import { testBucket } from "./test-bucket";
 
 afterEach(() => vi.unstubAllGlobals());
 
-const share = { generation: 1, public: true, accessKey: "key", bytes: 2, fileCount: 1, createdAt: 0, lastDeployAt: 0 };
+const share = { generation: 1, public: true, bytes: 2, fileCount: 1, createdAt: 0, lastDeployAt: 0 };
 
 async function fixture() {
   const f = testBucket();
   f.json("_users/mallory", { tokenHash: await sha256Hex("owner"), plan: "free", createdAt: 0 });
   f.json("_users/alice", { tokenHash: await sha256Hex("owner"), plan: "free", createdAt: 0 });
   for (const id of ["phish", "kit"]) {
-    f.json(`_sites/mallory/${id}`, share);
-    f.records.set(`sites/mallory/${id}/index.html`, { body: "hi" });
+    await f.share(`_sites/mallory/${id}`, share);
+    await f.file(`sites/mallory/${id}/index.html`, "hi");
   }
-  f.json("_sites/alice/docs", { generation: 1, public: false, accessKey: "key", bytes: 2, fileCount: 1, createdAt: 0, lastDeployAt: 0 });
+  await f.share("_sites/alice/docs", { generation: 1, public: false, bytes: 2, fileCount: 1, createdAt: 0, lastDeployAt: 0 });
   const owner = (method: string, path: string, body?: BodyInit, user = "mallory") => apexApp.fetch(new Request(`https://example.com${path}`, {
     method, body, headers: { authorization: `Bearer ${user}.owner`, ...(body ? { "content-length": String((body as string).length) } : {}) },
     ...({ duplex: "half" } as object),
@@ -51,7 +51,7 @@ describe("a takedown", () => {
   it("drops the share's pending uploads, so a full record cannot refuse it", async () => {
     const f = await fixture();
     for (const id of ["phish", "kit"]) {
-      f.json(`_sites/mallory/${id}`, { ...share, pending: { [`${"x".repeat(500)}.bin`]: { bytes: 1, expiresAt: Date.now() + 60_000 } } });
+      await f.share(`_sites/mallory/${id}`, { ...share, pending: { [`${"x".repeat(500)}.bin`]: { bytes: 1, expiresAt: Date.now() + 60_000 } } });
       f.records.set(`sites/mallory/${id}/${"x".repeat(500)}.bin`, { body: "x" });
     }
     expect((await f.admin("takedown", { username: "mallory", siteId: "phish" })).status).toBe(200);
@@ -96,7 +96,7 @@ describe("a suspension", () => {
 
   it("takes down a large account over several calls, each within its budget, skipping shares already down", async () => {
     const f = await fixture();
-    for (let i = 0; i < 25; i++) f.json(`_sites/mallory/s${String(i).padStart(2, "0")}`, share);
+    for (let i = 0; i < 25; i++) await f.share(`_sites/mallory/s${String(i).padStart(2, "0")}`, share);
     let takenDown = 0;
     let calls = 0;
     for (let done = false; !done; calls++) {
@@ -160,7 +160,7 @@ describe("a suspension", () => {
 
 describe("the abuse contact", () => {
   const limiter = { limit: async () => ({ success: true }) };
-  const gate = { accessKey: "realkey", label: "docs", cookieNames: ["__Host-as_auth_docs"], limiterKey: "alice-docs" };
+  const gate = { matches: async (key: string) => key === "realkey", label: "docs", cookieNames: ["__Host-as_auth_docs"], limiterKey: "alice-docs" };
   const prompt = async (env: Partial<Env>) => {
     const res = await checkAccessKey(new Request("https://alice-docs.example.com/"), { APEX_HOST: "example.com", ACCESS_LIMITER: limiter, ...env } as Env, gate);
     return (res as Response).text();

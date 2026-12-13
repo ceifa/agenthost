@@ -38,7 +38,8 @@ describe("account list", () => {
     for (const name of ["alice", "bob", "carol", "dan"]) f.json(`_users/${name}`, user);
     // Owners outside the page and a second LIST page around it.
     for (const name of ["aaron", "alice", "amy", "anna", "dave"]) f.records.set(`sites/${name}/docs/index.html`, { body: "x" });
-    f.json("_sites/alice/docs", { generation: 1 });
+    await f.share("_sites/alice/docs", { generation: 1, public: false }, "key", user.tokenHash);
+    await f.file("sites/alice/docs/index.html", "hi");
     f.records.set("sites/carol/old/index.html", { body: "x" });
     f.records.set("sites/dan/video/demo.mp4", { body: "x" });
     const flags = async (cursor = "") => {
@@ -96,12 +97,13 @@ describe("admin page loading", () => {
 describe("rename", () => {
   it("stops the old name publishing before it copies the account", async () => {
     const f = fixture();
-    f.json("_sites/alice/docs", { generation: 1 });
+    await f.share("_sites/alice/docs", { generation: 1, public: false }, "key", user.tokenHash);
+    await f.file("sites/alice/docs/index.html", "hi");
     let suspendedDuringCopy: boolean | undefined;
     const get = f.get.getMockImplementation()!;
-    f.get.mockImplementation(async (key: string) => {
+    f.get.mockImplementation(async (key: string, opts?: R2GetOptions) => {
       suspendedDuringCopy ??= (await getUser(f.bucket, "alice"))?.suspended;
-      return get(key);
+      return get(key, opts);
     });
     expect((await f.post("rename", JSON.stringify({ from: "alice", to: "bob" }))).status).toBe(200);
     expect(suspendedDuringCopy).toBe(true);

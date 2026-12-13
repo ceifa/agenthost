@@ -12,7 +12,6 @@
 //   guess comes from. A wrong or missing hint costs only the head start.
 
 import { RECORD_TTL_MS } from "./config";
-import { sha256Hex } from "./ids";
 import type { SiteMeta } from "./storage";
 
 export interface Gen {
@@ -33,8 +32,6 @@ export const knownGen = (gen: number): Gen => ({ guess: gen, confirmed: Promise.
 
 export interface Hint {
   gen: number;
-  // Readable without a key, so worth starting on for a request that has none.
-  open: boolean;
   // The record itself and when it was read. Hints written before these carry
   // only the guess.
   meta?: SiteMeta;
@@ -43,7 +40,6 @@ export interface Hint {
 
 export const hintOf = (meta: SiteMeta): Hint => ({
   gen: meta.generation,
-  open: meta.public || !(meta.accessKey || meta.keyHash),
   meta,
   at: Date.now(),
 });
@@ -69,10 +65,7 @@ export async function readHint(username: string, siteId: string): Promise<Hint |
 // too, so a reader near whoever changed it sees the change at once.
 export async function writeHint(username: string, siteId: string, meta: SiteMeta): Promise<void> {
   try {
-    // No access key is kept in a cache: the copy holds its hash, which the gate takes as well.
-    const { accessKey, ...rest } = meta;
-    const copy = accessKey ? { ...rest, keyHash: await sha256Hex(accessKey) } : meta;
-    await caches.default.put(hintRequest(username, siteId), new Response(JSON.stringify(hintOf(copy)), {
+    await caches.default.put(hintRequest(username, siteId), new Response(JSON.stringify(hintOf(meta)), {
       headers: { "content-type": "application/json", "cache-control": "public, max-age=2592000" },
     }));
   } catch {
