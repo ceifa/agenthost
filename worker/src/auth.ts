@@ -13,6 +13,8 @@ export type AppContext = Context<{ Bindings: Env }>;
 export interface OwnerCtx {
   username: string;
   user: UserRecord;
+  // The token's secret: it opens the access keys sealed for this owner.
+  secret: string;
 }
 
 export type OwnerResult =
@@ -33,13 +35,14 @@ export async function verifyOwner(req: Request, env: Env): Promise<OwnerResult> 
   // missing) so neither the message nor the timing reveals whether the username
   // exists.
   const expected = user?.tokenHash ?? "0".repeat(64); // sha256 hex is 64 chars
-  const match = timingSafeEqual(await sha256Hex(token.slice(dot + 1)), expected);
+  const secret = token.slice(dot + 1);
+  const match = timingSafeEqual(await sha256Hex(secret), expected);
   if (!user || !match) {
     return { ok: false, status: 403, error: "invalid owner token" };
   }
   // Said only to the token's holder, so it tells nobody else the account exists.
   if (user.suspended) return { ok: false, status: 403, error: "account suspended" };
-  return { ok: true, ctx: { username, user } };
+  return { ok: true, ctx: { username, user, secret } };
 }
 
 export async function requireOwner(c: AppContext): Promise<OwnerCtx | Response> {
@@ -103,13 +106,12 @@ export interface KeyLogin {
 export async function checkAccessKey(
   req: Request,
   env: Env,
+  // matches: whether a key offered is the share's.
   // throttle: false when a fresh record will be asked before this refusal is final.
   // cookieNames: the one a login sets first, then older names still accepted.
-  gate: { accessKey?: string; keyHash?: string; label: string; cookieNames: string[]; limiterKey: string; throttle?: boolean },
+  gate: { matches: (key: string) => Promise<boolean>; label: string; cookieNames: string[]; limiterKey: string; throttle?: boolean },
 ): Promise<string | KeyLogin | Response> {
-  const matches = async (key: string) => gate.accessKey !== undefined
-    ? timingSafeEqual(key, gate.accessKey)
-    : timingSafeEqual(await sha256Hex(key), gate.keyHash ?? "");
+  const { matches } = gate;
   for (const cookie of getCookies(req, gate.cookieNames)) {
     if (await matches(cookie)) return cookie;
   }

@@ -201,21 +201,6 @@ describe("admin and retention", () => {
     expect(f.get).not.toHaveBeenCalled();
   });
 
-  it("moves inline metadata and files during admin rename", async () => {
-    const f = testBucket(1);
-    f.json("_users/alice", user);
-    f.json("_sites/alice/docs", meta);
-    f.records.set("sites/alice/docs/index.html", { body: "<body>Home</body>" });
-    f.records.set("_visits/alice/docs", { body: "" });
-    const res = await handleAdmin(new Request("http://localhost/admin/api/rename", { method: "POST", body: JSON.stringify({ from: "alice", to: "bob" }), headers: { "content-type": "application/json" } }), f.env);
-    expect(res.status).toBe(200);
-    expect(await getMeta(f.bucket, "bob", "docs")).toEqual(meta);
-    expect(await getUser(f.bucket, "bob")).toEqual(user);
-    expect(f.records.get("sites/bob/docs/index.html")!.body).toBe("<body>Home</body>");
-    expect(f.records.has("_visits/bob/docs")).toBe(true);
-    expect([...f.records.keys()].some(k => k.includes("/alice/"))).toBe(false);
-  });
-
   it("sweeps multiple pages with correct free/paid policies and no profile GETs", async () => {
     const f = testBucket(1);
     f.json("_users/b", user);

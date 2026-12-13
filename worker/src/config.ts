@@ -42,6 +42,11 @@ export const SWEEP = { maxOps: 8_000, maxMs: 10 * 60_000 };
 // for the Free plan's 50 subrequests; on Paid it can be raised to thousands.
 export const SUSPEND_MAX_OPS = 40;
 
+// One call of the admin's migration to encryption at rest spends at most this
+// many R2 operations (one per file, plus a few per share), then answers with
+// where to resume. Needs Workers Paid, like SWEEP; on Free lower it to about 40.
+export const MIGRATE_MAX_OPS = 900;
+
 // A file under no share record is deleted by the sweep once it is this old. A
 // first publish writes its files before its record, and a presigned URL can
 // write for 15 minutes; a day is far past both.

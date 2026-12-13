@@ -5,7 +5,8 @@ import { getMeta } from "../src/storage";
 import { runRetentionSweep } from "../src/sweep";
 import { LIMITS, MAX_FILE_BYTES, MAX_RECORD_BYTES } from "../src/config";
 import { signDirectUpload } from "../src/r2-signed";
-import { testBucket } from "./test-bucket";
+import { testBucket, testKeyCheck } from "./test-bucket";
+import { dekFor, fileKey, keyMd5, sseHeaders } from "../src/crypto";
 import type { Env } from "../src/env";
 
 const r2 = {
@@ -57,10 +58,30 @@ describe("uploads into a share", () => {
     expect(res.status).toBe(200);
     const body = await res.json<{ uploadUrl: string; uploadHeaders: Record<string, string>; url: string }>();
     expect(new URL(body.uploadUrl).pathname).toBe("/shares-bucket/sites/alice/demo/video.mp4");
-    expect(body.uploadHeaders).toEqual({ "content-length": "4" });
     const meta = (await getMeta(f.bucket, "alice", "demo"))!;
-    expect(body.url).toBe(`https://alice-demo.example.com/?k=${meta.accessKey}`);
+    const key = new URL(body.url).searchParams.get("k")!;
+    expect(body.url).toBe(`https://alice-demo.example.com/?k=${key}`);
     expect(meta).toMatchObject({ generation: 0, bytes: 0, fileCount: 0, public: false, pending: { "video.mp4": { bytes: 4 } } });
+    // A new share is encrypted: its record keeps no key, and R2 takes the file
+    // only under the key signed into the URL, one that opens that file alone.
+    expect(meta.keyCheck).toBe(testKeyCheck("demo", key));
+    expect(meta).not.toHaveProperty("accessKey");
+    const ssec = await fileKey(await dekFor(f.env, "demo", key), "video.mp4");
+    expect(body.uploadHeaders).toEqual({ "content-length": "4", ...sseHeaders(ssec) });
+    expect(new URL(body.uploadUrl).searchParams.get("X-Amz-SignedHeaders")).toBe(
+      "content-length;host;x-amz-server-side-encryption-customer-algorithm;x-amz-server-side-encryption-customer-key;x-amz-server-side-encryption-customer-key-md5");
+  });
+
+  it("refuses a completed upload stored under another key", async () => {
+    const f = await fixture();
+    const prepared = await (await f.call("POST", "/shares/demo/uploads/prepare/video.mp4", { bytes: 4 })).json<{ url: string }>();
+    f.records.set("sites/alice/demo/video.mp4", { body: "data", ssecKeyMd5: keyMd5("ab".repeat(32)) });
+    expect((await f.call("POST", "/shares/demo/uploads/complete/video.mp4")).status).toBe(400);
+    expect(f.records.has("sites/alice/demo/video.mp4")).toBe(false);
+    const key = new URL(prepared.url).searchParams.get("k")!;
+    f.records.set("sites/alice/demo/video.mp4", { body: "data", ssecKeyMd5: keyMd5(await fileKey(await dekFor(f.env, "demo", key), "video.mp4")) });
+    expect((await f.call("POST", "/shares/demo/uploads/prepare/video.mp4", { bytes: 4 })).status).toBe(200);
+    expect((await f.call("POST", "/shares/demo/uploads/complete/video.mp4")).status).toBe(200);
   });
 
   it("commits a completed upload as a new generation and recounts the tree", async () => {
@@ -81,7 +102,7 @@ describe("uploads into a share", () => {
   it("signs a forced content type and refuses a malformed one", async () => {
     const f = await fixture();
     const res = await f.call("POST", "/shares/demo/uploads/prepare/clip.bin", { bytes: 4, contentType: "Video/WebM" });
-    expect((await res.json<{ uploadHeaders: Record<string, string> }>()).uploadHeaders).toEqual({ "content-length": "4", "content-type": "video/webm" });
+    expect((await res.json<{ uploadHeaders: Record<string, string> }>()).uploadHeaders).toMatchObject({ "content-length": "4", "content-type": "video/webm" });
     expect((await f.call("POST", "/shares/demo/uploads/prepare/other.bin", { bytes: 4, contentType: "not a type" })).status).toBe(400);
     expect((await getMeta(f.bucket, "alice", "demo"))!.pending).not.toHaveProperty(["other.bin"]);
   });

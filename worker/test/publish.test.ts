@@ -5,7 +5,8 @@ import { handleAdmin } from "../src/admin";
 import { getMeta, getUser, userUsage } from "../src/storage";
 import { clientIp, sha256Hex } from "../src/ids";
 import { LIMITS, MAX_FILES, MB, PUT_CONCURRENCY } from "../src/config";
-import { testBucket } from "./test-bucket";
+import { testBucket, testKeyCheck } from "./test-bucket";
+import { dekFor, fileKey, keyMd5 } from "../src/crypto";
 import { gzip, header, tar } from "./test-tar";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -175,9 +176,17 @@ describe("archive publishing", () => {
     expect(tokenUser).toBe(username);
     const user = (await getUser(f.bucket, username))!;
     expect(user).toMatchObject({ plan: "free", tokenHash: await sha256Hex(secret!) });
+    // The record keeps no key, only what recognises it and a seal the token opens.
     const meta = (await getMeta(f.bucket, username, "docs"))!;
-    expect(meta).toMatchObject({ generation: 1, bytes: 12, fileCount: 2, public: false, accessKey: key });
-    expect(f.records.get(`sites/${username}/docs/css/app.css`)).toMatchObject({ body: "a{}", httpMetadata: { contentType: "text/css; charset=utf-8" } });
+    expect(meta).toMatchObject({ generation: 1, bytes: 12, fileCount: 2, public: false, keyCheck: testKeyCheck("docs", key) });
+    expect(meta).not.toHaveProperty("accessKey");
+    expect(meta.ownerKey).not.toContain(key);
+    // Every file went to R2 encrypted under a key of its own.
+    const dek = await dekFor(f.env, "docs", key);
+    expect(f.records.get(`sites/${username}/docs/css/app.css`)).toMatchObject({
+      body: "a{}", httpMetadata: { contentType: "text/css; charset=utf-8" }, ssecKeyMd5: keyMd5(await fileKey(dek, "css/app.css")),
+    });
+    expect(f.records.get(`sites/${username}/docs/index.html`)!.ssecKeyMd5).toBe(keyMd5(await fileKey(dek, "index.html")));
   });
 
   it("keeps the access key on redeploy, returns it again and deletes files the new archive dropped", async () => {
@@ -190,7 +199,7 @@ describe("archive publishing", () => {
     expect(second).toMatchObject({ fileCount: 1, bytes: 3, url: `https://alice-docs.example.com/?k=${key}` });
     expect(f.records.has("sites/alice/docs/old.css")).toBe(false);
     expect(f.records.get("sites/alice/docs/index.html")!.body).toBe("two");
-    expect((await getMeta(f.bucket, "alice", "docs"))!).toMatchObject({ generation: 2, accessKey: key });
+    expect((await getMeta(f.bucket, "alice", "docs"))!).toMatchObject({ generation: 2, keyCheck: testKeyCheck("docs", key) });
   });
 
   it("merges into the tree, counting a replaced file once", async () => {
@@ -405,16 +414,34 @@ describe("publish commit", () => {
   // streamed, so a file another request committed meanwhile went uncounted.
   it("counts a file committed by another request while the body streamed", async () => {
     const f = await fixture();
+    f.json("_sites/alice/docs", { generation: 1, public: false, accessKey: "key", bytes: 0, fileCount: 0, createdAt: 0, lastDeployAt: 0 });
     const put = f.put.getMockImplementation()!;
     f.put.mockImplementation(async (key, body, opts) => {
-      if (key === "sites/alice/docs/index.html" && !f.records.has("_sites/alice/docs")) {
+      if (key === "sites/alice/docs/index.html" && !f.records.has("sites/alice/docs/late.md")) {
         f.records.set("sites/alice/docs/late.md", { body: "12345" });
-        f.json("_sites/alice/docs", { generation: 1, public: false, accessKey: "key", bytes: 5, fileCount: 1, createdAt: 0, lastDeployAt: 0 });
+        // Stamped as every record write is, so it is a new version of the record.
+        f.records.set("_sites/alice/docs", { body: "stamp", customMetadata: { json: JSON.stringify({ generation: 2, public: false, accessKey: "key", bytes: 5, fileCount: 1, createdAt: 0, lastDeployAt: 0 }) } });
       }
       return put(key, body, opts);
     });
     expect((await f.request(tar([{ name: "index.html", body: "<p>hi" }]))).status).toBe(200);
-    expect(await getMeta(f.bucket, "alice", "docs")).toMatchObject({ generation: 2, bytes: 10, fileCount: 2, accessKey: "key" });
+    expect(await getMeta(f.bucket, "alice", "docs")).toMatchObject({ generation: 3, bytes: 10, fileCount: 2, accessKey: "key" });
+  });
+
+  // Each request minted its own key for the new share, and the files of the one
+  // that commits second are encrypted under a key the record doesn't have.
+  it("refuses the second of two publishes that create the same share at once", async () => {
+    const f = await fixture();
+    const put = f.put.getMockImplementation()!;
+    f.put.mockImplementation(async (key, body, opts) => {
+      if (key === "sites/alice/docs/index.html" && !f.records.has("_sites/alice/docs")) {
+        f.json("_sites/alice/docs", { generation: 1, public: false, keyCheck: testKeyCheck("docs", "other"), bytes: 0, fileCount: 0, createdAt: 0, lastDeployAt: 0 });
+      }
+      return put(key, body, opts);
+    });
+    const res = await f.request(tar([{ name: "index.html", body: "<p>hi" }]));
+    expect(res.status).toBe(409);
+    expect(await getMeta(f.bucket, "alice", "docs")).toMatchObject({ keyCheck: testKeyCheck("docs", "other"), bytes: 5, fileCount: 1 });
   });
 });
 

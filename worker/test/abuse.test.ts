@@ -160,7 +160,7 @@ describe("a suspension", () => {
 
 describe("the abuse contact", () => {
   const limiter = { limit: async () => ({ success: true }) };
-  const gate = { accessKey: "realkey", label: "docs", cookieNames: ["__Host-as_auth_docs"], limiterKey: "alice-docs" };
+  const gate = { matches: async (key: string) => key === "realkey", label: "docs", cookieNames: ["__Host-as_auth_docs"], limiterKey: "alice-docs" };
   const prompt = async (env: Partial<Env>) => {
     const res = await checkAccessKey(new Request("https://alice-docs.example.com/"), { APEX_HOST: "example.com", ACCESS_LIMITER: limiter, ...env } as Env, gate);
     return (res as Response).text();

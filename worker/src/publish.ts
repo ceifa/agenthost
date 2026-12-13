@@ -11,9 +11,10 @@ import {
   sha256Hex,
   contentTypeFor,
   siteHost,
-  metaUrl,
+  shareUrl,
   clientIp,
 } from "./ids";
+import { EncryptionUnavailableError, claimLegacy, dekFor, cacheTag, encryptionConfigured, isEncrypted, keyFields, keyMatches, ownerAccessKey, sealedFor, PLAIN, type Sealed } from "./crypto";
 import { verifyOwner } from "./auth";
 import { warmShare } from "./serve";
 import { parseTar, TarLimitError, type TarEntry } from "./tar";
@@ -35,6 +36,7 @@ import {
   userKey,
   deleteKeys,
   RESERVED_FILE,
+  fileSsec,
   type SiteMeta,
 } from "./storage";
 
@@ -82,8 +84,9 @@ function streamEntry(
   key: string,
   entry: TarEntry,
   contentType: string,
+  ssecKey: string | null,
 ): { read: Promise<void>; stored: Promise<unknown> } {
-  const opts = { httpMetadata: { contentType } };
+  const opts = { httpMetadata: { contentType }, ssecKey: ssecKey ?? undefined };
   if (entry.size === 0) return { read: Promise.resolve(), stored: bucket.put(key, new Uint8Array(0), opts) };
   // R2 needs the length up front; FixedLengthStream carries it and rejects a mismatch.
   const { readable, writable } = new FixedLengthStream(entry.size);
@@ -226,6 +229,8 @@ async function readBounded(body: ReadableStream<Uint8Array>, max: number): Promi
   return out;
 }
 
+class ShareRaceError extends Error {}
+
 interface PublishError {
   status: number;
   message: string;
@@ -253,13 +258,16 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
   let username: string;
   let plan: "free" | "paid" = "free";
   let isNewUser = false;
-  let secret: string | undefined;
+  let secret: string;
+  // Nothing is written that this instance could not encrypt.
+  if (!encryptionConfigured(env)) return json({ error: new EncryptionUnavailableError().message }, 503);
 
   if (req.headers.has("authorization")) {
     const owner = await verifyOwner(req, env);
     if (!owner.ok) return json({ error: owner.error }, owner.status);
     username = owner.ctx.username;
     plan = owner.ctx.user.plan;
+    secret = owner.ctx.secret;
   } else {
     // Anonymous → always a brand-new account (owned shares require the token).
     // Each one comes with a full free quota, so the per-IP limit above bounds
@@ -292,6 +300,21 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
   // Uploads still in flight are neither counted here nor orphaned below.
   const existing = new Map(committedFiles(listed, username, siteId, existingMeta).map(o => [o.key, o.size]));
 
+  // The files go to R2 already encrypted, so the key is settled before the
+  // first byte: an existing share's, which its owner's token opens, or a new
+  // one. A share from before encryption is still written in clear; the
+  // migration takes it from there.
+  const mintedKey = existingMeta ? null : generateAccessKey();
+  let sealed: Sealed;
+  try {
+    sealed = mintedKey
+      ? { dek: await dekFor(env, siteId, mintedKey), tag: await cacheTag(env, siteId, mintedKey) }
+      : isEncrypted(existingMeta!) ? await sealedFor(env, siteId, existingMeta!, await ownerAccessKey(env, siteId, existingMeta!, secret)) : PLAIN;
+  } catch {
+    return json({ error: "this share's key can't be opened with that owner token" }, 403);
+  }
+  const ssecFor = (key: string) => sealed.plain ? Promise.resolve(null) : fileSsec(sealed, key);
+
   const gate = new PutGate(PUT_CONCURRENCY);
   const writtenKeys = new Set<string>();
   const warmKeys = new Set<string>();
@@ -320,7 +343,7 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
   let userStored: Promise<void> | null = null;
   const storeUser = (): Promise<void> => {
     userStored ??= (async () => putUser(env.SITES, username, {
-      tokenHash: await sha256Hex(secret!),
+      tokenHash: await sha256Hex(secret),
       plan: "free",
       createdAt: Date.now(),
     }))();
@@ -398,7 +421,7 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
           perr = admit(key, declared);
           if (!perr) {
             const { readable, writable } = new FixedLengthStream(declared);
-            const stored = env.SITES.put(key, readable, { httpMetadata: { contentType: contentTypeFor(name) } });
+            const stored = env.SITES.put(key, readable, { httpMetadata: { contentType: contentTypeFor(name) }, ssecKey: await ssecFor(key) ?? undefined });
             const abort = new AbortController();
             void stored.catch(error => {
               abort.abort(error);
@@ -411,7 +434,7 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
           const bytes = await readBounded(body, MAX_BUFFERED_BYTES);
           if (bytes.byteLength === 0) perr = fail(400, "empty file");
           else perr = admit(key, bytes.byteLength);
-          if (!perr) await env.SITES.put(key, bytes, { httpMetadata: { contentType: contentTypeFor(name) } });
+          if (!perr) await env.SITES.put(key, bytes, { httpMetadata: { contentType: contentTypeFor(name) }, ssecKey: await ssecFor(key) ?? undefined });
         }
       }
     } else {
@@ -440,7 +463,7 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
         const key = siteFileKey(username, siteId, path);
         perr = admit(key, entry.size);
         if (perr) break;
-        const { read, stored } = streamEntry(env.SITES, key, entry, contentTypeFor(path));
+        const { read, stored } = streamEntry(env.SITES, key, entry, contentTypeFor(path), await ssecFor(key));
         await gate.add(() => stored);
         await read;
       }
@@ -486,28 +509,41 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
   // Totals come from the listing taken before the stream. When the record moved
   // since (an upload completed, another publish committed), they are counted
   // again from R2, or the files that landed meanwhile would go uncounted.
-  const meta = (await updateMeta(env.SITES, username, siteId, async (current): Promise<SiteMeta> => ({
-    ...current,
-    ...(current?.accessKey || current?.keyHash ? {} : { accessKey: generateAccessKey() }),
-    generation: (current?.generation ?? 0) + 1,
-    createdAt: current?.createdAt ?? now,
-    lastDeployAt: now,
-    ...(current && current !== existingMeta ? await countShare(env.SITES, username, siteId, current) : { bytes: totalBytes, fileCount }),
-    public: current?.public ?? false,
-  }), seen))!;
+  let meta: SiteMeta;
+  try {
+    meta = (await updateMeta(env.SITES, username, siteId, async (current): Promise<SiteMeta> => {
+      // Another request created the share while this one streamed, under its
+      // own key: the files written here are encrypted under one it doesn't have.
+      if (current && mintedKey && !(await keyMatches(env, siteId, current, mintedKey))) throw new ShareRaceError();
+      const base = current ? await claimLegacy(env, siteId, current, secret) : await keyFields(env, siteId, secret, mintedKey!, mintedKey!, false);
+      return {
+        ...base,
+        generation: (current?.generation ?? 0) + 1,
+        createdAt: current?.createdAt ?? now,
+        lastDeployAt: now,
+        ...(current && current !== existingMeta ? await countShare(env.SITES, username, siteId, current) : { bytes: totalBytes, fileCount }),
+        public: current?.public ?? false,
+      };
+    }, seen))!;
+  } catch (error) {
+    if (!(error instanceof ShareRaceError)) throw error;
+    await updateMeta(env.SITES, username, siteId, recount).catch(() => {});
+    return json({ error: "another request created this share while this one was publishing; publish again" }, 409);
+  }
 
+  const key = mintedKey ?? await ownerAccessKey(env, siteId, meta, secret);
   if (ctx) {
     const prefix = sitePrefix(username, siteId);
     const paths = [...warmKeys].slice(0, WARM.files).map(key => key.slice(prefix.length));
-    ctx.waitUntil(warmShare(env, ctx, username, siteId, meta, paths));
+    ctx.waitUntil(warmShare(env, ctx, username, siteId, meta, key, paths));
   }
 
   return json({
-    url: metaUrl(siteHost(username, siteId, env.APEX_HOST), meta),
+    url: shareUrl(siteHost(username, siteId, env.APEX_HOST), meta.public ? null : key),
     id: siteId,
     username,
     fileCount,
     bytes: totalBytes,
-    ...(secret ? { ownerToken: `${username}.${secret}` } : {}),
+    ...(isNewUser ? { ownerToken: `${username}.${secret}` } : {}),
   });
 }

@@ -4,9 +4,11 @@
 
 import type { Env } from "./env";
 import { AUTH_COOKIE_PREFIX, LEGACY_AUTH_COOKIE_PREFIX, CACHE_MAX_BYTES, RENDER_VERSION, LIVE, RECORD_TTL_MS } from "./config";
-import { sha256Hex, clientIp, contentTypeFor, encodePath, shareUrl, siteHost, timingSafeEqual } from "./ids";
+import { sha256Hex, clientIp, contentTypeFor, encodePath, shareUrl, siteHost } from "./ids";
 import { checkAccessKey, getCookies, PRIVATE_HEADERS, type KeyLogin } from "./auth";
-import { committedFiles, getMeta, listAll, mapBounded, siteFileKey, sitePrefix, visitKey, type SiteMeta } from "./storage";
+import { cacheSpace, committedFiles, getFile, getMeta, listAll, mapBounded, siteFileKey, sitePrefix, visitKey, type SiteMeta } from "./storage";
+import { encryptionConfigured, guessSealed, isEncrypted, isGated, keyMatches, publicKey, sameSealed, sealedFor, type Sealed } from "./crypto";
+import { encryptShare } from "./migrate";
 import { renderDoc, homeDoc, loadDocIndexCached, readMarkdownSource, type LoadedDocIndex } from "./markdown";
 import { forgetHint, knownGen, readHint, trustedRecord, writeHint, type Gen, type Hint } from "./generation";
 import { shareWidget, liveScript, notFoundHtml, goneHtml, fileIndexHtml, STRIP_KEY_SCRIPT } from "./templates";
@@ -139,13 +141,13 @@ function classify(username: string, siteId: string, rel: string): Target {
 // File keys don't carry the generation, so the candidates for a route can be
 // read side by side instead of one miss after another. A read that turns out
 // not to be needed is dropped; one that is needed is kept for serving.
-async function resolveTarget(env: Env, ctx: ExecutionContext, req: Request, username: string, siteId: string, rest: string, gen: Gen, asFile: boolean): Promise<Target | null> {
+async function resolveTarget(env: Env, ctx: ExecutionContext, req: Request, username: string, siteId: string, rest: string, gen: Gen, asFile: boolean, sealed: Sealed): Promise<Target | null> {
   const probe = async (rel: string): Promise<Target | null> => {
     const target = classify(username, siteId, rel);
     const conditional = target.kind === "static" || asFile;
     const object = req.method === "HEAD"
       ? await env.SITES.head(target.key)
-      : await env.SITES.get(target.key, conditional ? { onlyIf: req.headers, range: req.headers } : undefined);
+      : await getFile(env.SITES, target.key, sealed, conditional ? { onlyIf: req.headers, range: req.headers } : undefined);
     return object ? { ...target, object } : null;
   };
   // Starts a read that may go unused: its failure is only raised if awaited,
@@ -165,7 +167,7 @@ async function resolveTarget(env: Env, ctx: ExecutionContext, req: Request, user
     // rather than after the index names it.
     // Its own flag: an index out of the cache only matters if it gets used.
     const indexGen: Gen = { ...gen, cached: false };
-    const index = ahead(loadDocIndexCached(env, ctx, username, siteId, indexGen));
+    const index = ahead(loadDocIndexCached(env, ctx, username, siteId, indexGen, sealed));
     const readme = req.method === "GET" && !asFile ? ahead(probe("README.md")) : null;
     let page: Target | null;
     try {
@@ -204,7 +206,7 @@ async function resolveTarget(env: Env, ctx: ExecutionContext, req: Request, user
       // A rendered Markdown page needs the navigation index too; start it
       // alongside the file probe (and record read) instead of after both.
       const indexGen: Gen = { ...gen, cached: false };
-      const index = ahead(loadDocIndexCached(env, ctx, username, siteId, indexGen));
+      const index = ahead(loadDocIndexCached(env, ctx, username, siteId, indexGen, sealed));
       const target = await probe(rest);
       if (target) {
         try {
@@ -255,9 +257,10 @@ async function resolveTargetCached(
   gen: Gen,
   req: Request,
   asFile: boolean,
+  sealed: Sealed,
 ): Promise<Target | null> {
   const cache = caches.default;
-  const key = (g: number) => new Request(`https://as-routes.internal/${username}/${siteId}/g${g}/r${RENDER_VERSION}/${encodePath(rest)}`);
+  const key = (g: number) => new Request(`https://as-routes.internal/${cacheSpace(username, siteId, sealed.tag)}/g${g}/r${RENDER_VERSION}/${encodePath(rest)}`);
   if (gen.guess !== null) {
     const hit = await cache.match(key(gen.guess));
     if (hit) {
@@ -266,7 +269,7 @@ async function resolveTargetCached(
     }
   }
 
-  const target = await resolveTarget(env, ctx, req, username, siteId, rest, gen, asFile);
+  const target = await resolveTarget(env, ctx, req, username, siteId, rest, gen, asFile, sealed);
   if (target) {
     ctx.waitUntil(gen.confirmed.then(g => g === null ? undefined : cache.put(key(g), new Response(target.relPath, {
       headers: { "content-type": "text/plain; charset=utf-8", "cache-control": IMMUTABLE_CACHE },
@@ -285,10 +288,11 @@ export function cacheKeyPath(
   gen: number,
   target: { kind: TargetKind; relPath: string },
   raw: boolean,
+  tag = "",
 ): string {
   const rendered = target.kind === "index" || (target.kind === "md" && !raw);
   const version = rendered ? `/r${RENDER_VERSION}` : "";
-  return `${CACHE_HOST}/${username}/${siteId}/g${gen}${version}/${encodePath(target.relPath)}${raw ? "?raw" : ""}`;
+  return `${CACHE_HOST}/${cacheSpace(username, siteId, tag)}/g${gen}${version}/${encodePath(target.relPath)}${raw ? "?raw" : ""}`;
 }
 
 // Retention counts from the last visit, so a reader opening a share keeps it.
@@ -309,6 +313,16 @@ function recordVisit(env: Env, ctx: ExecutionContext, username: string, siteId: 
     await env.SITES.put(visitKey(username, siteId), "");
     await caches.default.put(marker, new Response(null, { headers: { "cache-control": `public, s-maxage=${DAY_MS / 1000}` } }));
   })().catch(() => visited.delete(id)));
+}
+
+// A share's migration runs once per isolate at a time; it is idempotent, so a
+// run cut short is finished by the next visit.
+const migrating = new Set<string>();
+function migrateOnce(env: Env, ctx: ExecutionContext, username: string, siteId: string, key: string): void {
+  const id = `${username}/${siteId}`;
+  if (migrating.has(id)) return;
+  migrating.add(id);
+  ctx.waitUntil(encryptShare(env, username, siteId, key).catch(() => {}).finally(() => migrating.delete(id)));
 }
 
 export async function handleSite(
@@ -346,8 +360,8 @@ export async function handleSite(
     const value = req.headers.get(name);
     if (value !== null) cacheHeaders.set(name, value);
   }
-  const lookupBody = (t: Target, g: number) =>
-    cache.match(new Request(cacheKeyPath(username, siteId, g, t, asFile), isPage(t) ? undefined : { headers: cacheHeaders }));
+  const lookupBody = (t: Target, g: number, tag: string) =>
+    cache.match(new Request(cacheKeyPath(username, siteId, g, t, asFile, tag), isPage(t) ? undefined : { headers: cacheHeaders }));
 
   // The record decides everything below. A copy this location read or wrote
   // moments ago stands in for it; otherwise it is one R2 round trip away. The
@@ -371,41 +385,44 @@ export async function handleSite(
   if (trusted && trusted.age >= RECORD_TTL_MS / 2) ctx.waitUntil(renew().catch(() => {}));
   const reading = trusted ? null : readFresh();
   const cookieNames = [AUTH_COOKIE_PREFIX + siteId, LEGACY_AUTH_COOKIE_PREFIX + siteId];
+  const offered = [url.searchParams.get("k") ?? "", ...getCookies(req, cookieNames)].filter(Boolean);
   // Only for a request the share's last-seen record would let in: any at all
-  // when it was open, else one offering the key that record holds the hash of.
-  // That costs a hash and no I/O.
-  const promising = async (seen: Hint) => {
-    if (seen.meta?.tombstone) return false;
-    if (seen.open) return true;
-    const keyHash = seen.meta?.keyHash;
-    if (!keyHash) return false;
-    for (const offered of [url.searchParams.get("k") ?? "", ...getCookies(req, cookieNames)]) {
-      if (offered && timingSafeEqual(await sha256Hex(offered), keyHash)) return true;
+  // when it was open, else one offering the key that record recognises. That
+  // costs a hash or an HMAC and no I/O. What it reads the files with comes
+  // from that record too.
+  const promising = async (seen: Hint): Promise<Sealed | null> => {
+    const meta = seen.meta;
+    if (!meta || meta.tombstone) return null;
+    if (!isGated(meta)) return sealedFor(env, siteId, meta, publicKey(meta));
+    for (const key of offered) {
+      if (await keyMatches(env, siteId, meta, key)) return sealedFor(env, siteId, meta, key);
     }
-    return false;
+    return null;
   };
-  let ahead: { gen: Gen; target: Promise<Target | null>; body: Promise<Response | undefined>; settle: (g: number | null) => void } | null = null;
+  let ahead: { gen: Gen; sealed: Sealed; target: Promise<Target | null>; body: Promise<Response | undefined>; settle: (g: number | null) => void } | null = null;
   // A location that hasn't seen the share lately can't check the key, so it
   // takes a key or cookie on trust, a few times a minute per caller: past that a
-  // junk key would buy a listing and file reads for the price of a request.
-  const start = !readable ? false : hint ? await promising(hint)
-    : (url.searchParams.has("k") || getCookies(req, cookieNames).length > 0) &&
-      (await env.ACCESS_LIMITER.limit({ key: `${clientIp(req)}:ahead` })).success;
-  if (start) {
+  // junk key would buy a listing for the price of a request. Its files it can't
+  // buy at all: R2 refuses to read them under a key that isn't the share's.
+  const aheadSealed = !readable ? null : hint ? await promising(hint).catch(() => null)
+    : offered.length > 0 && encryptionConfigured(env) && (await env.ACCESS_LIMITER.limit({ key: `${clientIp(req)}:ahead` })).success
+      ? await guessSealed(env, siteId, offered[0]!)
+      : null;
+  if (aheadSealed) {
     let settle!: (g: number | null) => void;
     // With a hint, the caches are asked under its generation, and R2 only for
     // what they lack. Without one this location has not served the share
     // lately, so its caches are skipped and the files read straight from R2.
     const gen: Gen = { guess: hint?.gen ?? null, confirmed: new Promise(resolve => (settle = resolve)), cached: false };
-    const target = resolveTargetCached(env, ctx, username, siteId, rest, gen, req, asFile);
+    const target = resolveTargetCached(env, ctx, username, siteId, rest, gen, req, asFile, aheadSealed);
     // A route that came without its object is in the caches: ask for the body
     // too, unless the answer is likely to be a 304 or is a HEAD.
     const body = target.then(t =>
       t && !t.object && gen.guess !== null && !(isPage(t) && (req.method === "HEAD" || req.headers.has("if-none-match")))
-        ? lookupBody(t, gen.guess)
+        ? lookupBody(t, gen.guess, aheadSealed.tag)
         : undefined);
     ctx.waitUntil(body.catch(() => {}));
-    ahead = { gen, target, body, settle };
+    ahead = { gen, sealed: aheadSealed, target, body, settle };
   }
   const cancelBody = (body: Promise<Response | undefined>) => ctx.waitUntil(body.then(r => r?.body?.cancel()).catch(() => {}));
   const cancelObject = (t: Target | null) => {
@@ -429,9 +446,9 @@ export async function handleSite(
   const verdict = async (meta: SiteMeta | null, fresh: boolean): Promise<Response | { meta: SiteMeta; key: string | null; login: KeyLogin | null }> => {
     if (!meta) return htmlResponse(notFoundHtml(), 404);
     if (meta.tombstone) return htmlResponse(goneHtml(), 410);
-    if (meta.public || !(meta.accessKey || meta.keyHash)) return { meta, key: null, login: null };
+    if (!isGated(meta)) return { meta, key: null, login: null };
     const gate = await checkAccessKey(req, env, {
-      accessKey: meta.accessKey, keyHash: meta.keyHash, label: siteId, cookieNames, limiterKey: `${username}-${siteId}`, throttle: fresh,
+      matches: key => keyMatches(env, siteId, meta, key), label: siteId, cookieNames, limiterKey: `${username}-${siteId}`, throttle: fresh,
     });
     if (gate instanceof Response) return gate;
     return typeof gate === "string" ? { meta, key: gate, login: null } : { meta, key: gate.key, login: gate };
@@ -458,6 +475,17 @@ export async function handleSite(
   const { meta, key, login } = admitted;
   const gen = meta.generation;
   const gated = key !== null;
+  let sealed: Sealed;
+  try {
+    sealed = await sealedFor(env, siteId, meta, gated ? key : publicKey(meta));
+  } catch (error) {
+    dropAhead();
+    throw error;
+  }
+  // A share from before encryption is encrypted the first time someone who
+  // holds its key opens it.
+  const legacyKey = key ?? meta.accessKey;
+  if (!isEncrypted(meta) && legacyKey && encryptionConfigured(env)) migrateOnce(env, ctx, username, siteId, legacyKey);
 
   const share = shareUrl(host, key);
   const live = versionTag(gen);
@@ -480,7 +508,7 @@ export async function handleSite(
   if (ahead) {
     try {
       target = await ahead.target;
-      resolved = !ahead.gen.cached || ahead.gen.guess === gen;
+      resolved = (!ahead.gen.cached || ahead.gen.guess === gen) && sameSealed(ahead.sealed, sealed);
     } catch {
       /* resolved again below, where a failure is the request's own */
     }
@@ -493,7 +521,7 @@ export async function handleSite(
       dropAhead();
     }
   }
-  if (!resolved) target = await resolveTargetCached(env, ctx, username, siteId, rest, knownGen(gen), req, asFile);
+  if (!resolved) target = await resolveTargetCached(env, ctx, username, siteId, rest, knownGen(gen), req, asFile, sealed);
   // The body lookup already under way, to be used once or let go.
   const takeBody = () => {
     const body = bodyAhead;
@@ -512,14 +540,14 @@ export async function handleSite(
   }
   if (!target) {
     dropBody();
-    const custom = await env.SITES.get(siteFileKey(username, siteId, "404.html"));
-    if (custom) return decorate(req.method === "HEAD" ? null : custom.body, { shareUrl: share, live, lastDeployAt: meta.lastDeployAt, stripKey, gated }, 404);
+    const custom = await getFile(env.SITES, siteFileKey(username, siteId, "404.html"), sealed);
+    if (custom && "body" in custom) return decorate(req.method === "HEAD" ? null : custom.body, { shareUrl: share, live, lastDeployAt: meta.lastDeployAt, stripKey, gated }, 404);
     return htmlResponse(notFoundHtml(), 404);
   }
 
   recordVisit(env, ctx, username, siteId);
 
-  const cacheReq = new Request(cacheKeyPath(username, siteId, gen, target, asFile));
+  const cacheReq = new Request(cacheKeyPath(username, siteId, gen, target, asFile, sealed.tag));
   const cancelPrefetch = () => {
     if (target.object && "body" in target.object) ctx.waitUntil(target.object.body.cancel());
   };
@@ -532,7 +560,7 @@ export async function handleSite(
     // Authorization runs before evaluating this validator. No key is stored in
     // a shared cache entry or exposed in an ETag. The key goes in as its hash,
     // all a record copy from the edge cache has, so both agree on the ETag.
-    const keyHash = meta.accessKey ? await sha256Hex(meta.accessKey) : meta.keyHash;
+    const keyHash = meta.keyCheck ?? (meta.accessKey ? await sha256Hex(meta.accessKey) : meta.keyHash);
     const etag = `W/"${await sha256Hex(JSON.stringify([versionTag(gen), target.relPath, host, meta.public, keyHash, meta.lastDeployAt]))}"`;
     // A login always gets the page: a 304 would reuse a copy that may predate the key.
     const matches = !login && (req.method === "GET" || req.method === "HEAD") && etagMatches(req.headers.get("if-none-match"), etag);
@@ -581,9 +609,9 @@ export async function handleSite(
     return serveHtmlCached(async () => {
       const indexPromise = target.docIndex
         ? Promise.resolve(target.docIndex)
-        : loadDocIndexCached(env, ctx, username, siteId, knownGen(gen));
+        : loadDocIndexCached(env, ctx, username, siteId, knownGen(gen), sealed);
       ctx.waitUntil(indexPromise.catch(() => {}));
-      const obj = target.object ?? await env.SITES.get(target.key);
+      const obj = target.object ?? await getFile(env.SITES, target.key, sealed);
       if (!obj || !("body" in obj)) return null;
       const [source, index] = await Promise.all([
         readMarkdownSource(obj as R2ObjectBody),
@@ -595,7 +623,7 @@ export async function handleSite(
 
   if (target.kind === "html" && !download) {
     return serveHtmlCached(async () => {
-      const obj = target.object ?? await env.SITES.get(target.key);
+      const obj = target.object ?? await getFile(env.SITES, target.key, sealed);
       return obj && "body" in obj ? (obj as R2ObjectBody).body : null;
     });
   }
@@ -625,7 +653,7 @@ export async function handleSite(
   }
   if (hit?.body) ctx.waitUntil(hit.body.cancel());
 
-  const obj = target.object ?? (req.method === "HEAD" ? await env.SITES.head(target.key) : await env.SITES.get(target.key, conditional ? { onlyIf: req.headers, range: req.headers } : undefined));
+  const obj = target.object ?? (req.method === "HEAD" ? await env.SITES.head(target.key) : await getFile(env.SITES, target.key, sealed, conditional ? { onlyIf: req.headers, range: req.headers } : undefined));
   if (!obj) return htmlResponse(notFoundHtml(), 404);
 
   const h = new Headers();
@@ -679,10 +707,10 @@ export async function handleSite(
 // so the first reader nearby (usually whoever the agent hands the link to)
 // finds its routes and bodies cached. Best effort: a page that fails here is
 // simply read on its first real visit.
-export async function warmShare(env: Env, ctx: ExecutionContext, username: string, siteId: string, meta: SiteMeta, paths: string[]): Promise<void> {
+export async function warmShare(env: Env, ctx: ExecutionContext, username: string, siteId: string, meta: SiteMeta, key: string | null, paths: string[]): Promise<void> {
   const host = siteHost(username, siteId, env.APEX_HOST);
   const headers = new Headers();
-  if (!meta.public && meta.accessKey) headers.set("cookie", `${AUTH_COOKIE_PREFIX}${siteId}=${meta.accessKey}`);
+  if (isGated(meta) && key) headers.set("cookie", `${AUTH_COOKIE_PREFIX}${siteId}=${key}`);
   await mapBounded(["", ...paths], async path => {
     try {
       const res = await handleSite(new Request(`https://${host}/${encodePath(path)}`, { headers }), env, ctx, username, siteId, host);

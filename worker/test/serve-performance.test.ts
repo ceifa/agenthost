@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { TEST_PEPPER, testKeyCheck } from "./test-bucket";
 import { handleSite, cacheKeyPath, warmShare } from "../src/serve";
 import { sha256Hex } from "../src/ids";
 import { CACHE_MAX_BYTES, RECORD_TTL_MS, RENDER_VERSION } from "../src/config";
@@ -62,7 +63,7 @@ function fixture(files: Record<string, string>, types: Record<string, string> = 
     transform(response: Response) { return response; }
   });
   const limiter = { limit: vi.fn(async (_: { key: string }) => ({ success: true })) };
-  const env = { SITES: bucket, APEX_HOST: "example.com", ACCESS_LIMITER: limiter } as unknown as Env;
+  const env = { SITES: bucket, APEX_HOST: "example.com", ACCESS_LIMITER: limiter, ENCRYPTION_PEPPER: TEST_PEPPER } as unknown as Env;
   const ctx = { waitUntil: (p: Promise<unknown>) => pending.push(p) } as unknown as ExecutionContext;
   const request = (path = "/", headers?: HeadersInit, method = "GET") =>
     handleSite(new Request("https://u-docs.example.com" + path, { headers, method }), env, ctx, "u", "docs", "u-docs.example.com");
@@ -86,7 +87,12 @@ function fixture(files: Record<string, string>, types: Record<string, string> = 
     await writeHint("u", "docs", meta as SiteMeta);
     await lapse();
   };
-  return { meta, objects, bucket, cache, cacheEntries, limiter, env, ctx, request, settle, warm, lapse, seen };
+  // Makes the share private under `k`, encrypted as every share is now.
+  const key = (k: string) => {
+    delete meta.accessKey;
+    meta.keyCheck = testKeyCheck("docs", k);
+  };
+  return { meta, objects, bucket, cache, cacheEntries, limiter, env, ctx, request, settle, warm, lapse, seen, key };
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -119,7 +125,7 @@ describe("serving I/O budgets", () => {
     // The route, from where this location last left off; no body lookup.
     expect(lookups(f)).toEqual(["as-hints.internal", "as-routes.internal"]);
     f.meta.public = false;
-    f.meta.accessKey = "secret";
+    f.key("secret");
     await f.lapse();
     expect((await f.request("/", { "if-none-match": etag })).status).toBe(401);
     const authorized = await f.request("/", { "if-none-match": etag, cookie: "as_auth_docs=secret" });
@@ -280,7 +286,7 @@ describe("serving I/O budgets", () => {
       return new Response(new ReadableStream<Uint8Array>({ cancel() { state.cancelled = true; } }), hit);
     });
     f.meta.public = false;
-    f.meta.accessKey = "new-key";
+    f.key("new-key");
     await f.lapse();
     const denied = await f.request();
     expect(denied.status).toBe(401);
@@ -301,10 +307,10 @@ describe("serving I/O budgets", () => {
   it("checks rotated keys on warm routes without caching reader credentials", async () => {
     const f = fixture({ "index.html": "<body>Secret</body>" });
     f.meta.public = false;
-    f.meta.accessKey = "old-key";
+    f.key("old-key");
     expect((await f.request("/", { cookie: "as_auth_docs=old-key" })).status).toBe(200);
     await f.settle();
-    f.meta.accessKey = "new-key";
+    f.key("new-key");
     await f.lapse();
     expect((await f.request("/", { cookie: "as_auth_docs=old-key" })).status).toBe(401);
     expect((await f.request("/", { cookie: "as_auth_docs=new-key" })).status).toBe(200);
@@ -325,7 +331,7 @@ describe("opening a share link", () => {
   const locked = (files: Record<string, string>) => {
     const f = fixture(files);
     f.meta.public = false;
-    f.meta.accessKey = "key";
+    f.key("key");
     return f;
   };
 
@@ -622,7 +628,7 @@ describe("work started while the record is read", () => {
   const locked = (files: Record<string, string>) => {
     const f = fixture(files);
     f.meta.public = false;
-    f.meta.accessKey = "key";
+    f.key("key");
     return f;
   };
 
@@ -642,9 +648,10 @@ describe("work started while the record is read", () => {
     expect(res.status).toBe(200);
     await res.text();
     await f.settle();
-    // Each file was read once, and the route is cached under the record's generation.
+    // Each file was read once, and the route is cached under the record's
+    // generation, behind the tag only the key derives.
     expect(contentReads(f).sort()).toEqual(reads);
-    expect(stored(f).some(url => url.startsWith("https://as-routes.internal/u/docs/g1/"))).toBe(true);
+    expect(stored(f).some(url => /^https:\/\/as-routes\.internal\/u\/docs\/[\w-]{22}\/g1\//.test(url))).toBe(true);
   });
 
   it("waits for the record on a first visit once the caller has used its allowance", async () => {
@@ -695,7 +702,7 @@ describe("work started while the record is read", () => {
   it("lets go of what it read, and stores none of it, when the key was rotated meanwhile", async () => {
     const f = locked({ "index.html": "<body>Secret</body>", "README.md": "# Secret" });
     await f.seen();
-    f.meta.accessKey = "rotated";
+    f.key("rotated");
     const cancelled: string[] = [];
     const original = f.bucket.get.getMockImplementation()!;
     f.bucket.get.mockImplementation(async (key, opts) => {
@@ -803,14 +810,14 @@ describe("the record this location keeps", () => {
   const locked = (files: Record<string, string>) => {
     const f = fixture(files);
     f.meta.public = false;
-    f.meta.accessKey = "old-key";
+    f.key("old-key");
     return f;
   };
 
   it("lets the key a share was rotated to in at once, and the old one only until the copy lapses", async () => {
     const f = locked({ "index.html": "<body>Home</body>" });
     await f.warm("/?k=old-key");
-    f.meta.accessKey = "new-key";
+    f.key("new-key");
     // A refusal from the copy is checked against the record itself.
     expect((await f.request("/", { cookie: "as_auth_docs=new-key" })).status).toBe(200);
     expect(f.bucket.head.mock.calls.map(([key]) => key)).toEqual(controlKeys);
@@ -818,7 +825,7 @@ describe("the record this location keeps", () => {
     // That read is now the copy; elsewhere the old key holds until it lapses.
     const g = locked({ "index.html": "<body>Home</body>" });
     await g.warm("/?k=old-key");
-    g.meta.accessKey = "new-key";
+    g.key("new-key");
     expect((await g.request("/", { cookie: "as_auth_docs=old-key" })).status).toBe(200);
     await g.settle();
     await g.lapse();
@@ -845,8 +852,8 @@ describe("the record this location keeps", () => {
   it("leaves what was just published ready for its first reader", async () => {
     const f = fixture({ "README.md": "# Home", "guide.md": "# Guide", "app.css": "body{}" });
     f.meta.public = false;
-    f.meta.accessKey = "key";
-    await warmShare(f.env, f.ctx, "u", "docs", { ...f.meta, createdAt: 1, bytes: 0, fileCount: 3 }, ["guide.md", "app.css"]);
+    f.key("key");
+    await warmShare(f.env, f.ctx, "u", "docs", { ...f.meta, createdAt: 1, bytes: 0, fileCount: 3 }, "key", ["guide.md", "app.css"]);
     await f.settle();
     vi.clearAllMocks();
     for (const path of ["/?k=key", "/guide.md", "/app.css"]) {
@@ -1054,10 +1061,10 @@ describe("visits", () => {
     const { handleSite: serve } = await import("../src/serve");
     const f = fixture({ "index.html": "<body>Home</body>" });
     f.meta.public = false;
-    f.meta.accessKey = "key";
+    f.key("key");
     const pending: Promise<unknown>[] = [];
     const ctx = { waitUntil: (p: Promise<unknown>) => pending.push(p) } as unknown as ExecutionContext;
-    const env = { SITES: f.bucket, APEX_HOST: "example.com" } as unknown as Env;
+    const env = { SITES: f.bucket, APEX_HOST: "example.com", ENCRYPTION_PEPPER: TEST_PEPPER } as unknown as Env;
     const request = async (path: string, headers?: HeadersInit) => {
       await (await serve(new Request("https://u-docs.example.com" + path, { headers }), env, ctx, "u", "docs", "u-docs.example.com")).text();
       await Promise.all(pending.splice(0));

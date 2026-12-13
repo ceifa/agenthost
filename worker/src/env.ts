@@ -7,6 +7,9 @@ export interface Env {
   APEX_HOST: string; // control-plane host (landing + /publish)
   // Where abuse reports go. Unset, no "Report abuse" link is shown anywhere.
   ABUSE_EMAIL?: string;
+  // 32 random bytes as hex. Half of every key that encrypts a share's files
+  // (crypto.ts): lose it, or change it, and no encrypted share opens again.
+  ENCRYPTION_PEPPER?: string;
   // Object-scoped S3 credentials used only to generate short-lived presigned
   // URLs. Asset payloads travel directly between the client and R2.
   R2_ACCOUNT_ID?: string;

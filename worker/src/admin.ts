@@ -7,7 +7,6 @@ import { Hono } from "hono";
 import type { Env } from "./env";
 import { isLocalDev, verifyAdmin, type AppContext } from "./auth";
 import {
-  listAll,
   listUsersPage,
   listSitesPage,
   deleteKeys,
@@ -16,14 +15,12 @@ import {
   updateUser,
   paginate,
   siteFileKey,
-  userSitesPrefix,
-  userKey,
-  mapBounded,
   owners,
   type SiteMeta,
 } from "./storage";
-import { isValidUsername } from "./ids";
-import { SUSPEND_MAX_OPS } from "./config";
+import { MIGRATE_MAX_OPS, SUSPEND_MAX_OPS } from "./config";
+import { encryptionConfigured, EncryptionUnavailableError } from "./crypto";
+import { encryptLegacyShares } from "./migrate";
 
 const api = new Hono<{ Bindings: Env }>();
 
@@ -100,31 +97,16 @@ api.post("/plan", async (c) => {
   return c.json({ ok: true, username, plan });
 });
 
-api.post("/rename", async (c) => {
-  const body = await readFields(c, "from", "to");
-  if (!body) return c.json({ error: "from and to required" }, 400);
-  const { from, to } = body;
-  if (!isValidUsername(to)) return c.json({ error: "invalid target username" }, 400);
-  const user = await getUser(c.env.SITES, from);
-  if (!user) return c.json({ error: "unknown username" }, 404);
-  if (!await updateUser(c.env.SITES, to, current => current ? null : user)) return c.json({ error: "username taken" }, 409);
-  // The old name stops publishing before the copy lists it, so nothing lands
-  // under it after its files have moved.
-  await updateUser(c.env.SITES, from, current => current && { ...current, suspended: true });
-
-  const objs = await listAll(c.env.SITES, userSitesPrefix(from));
-  const flat = [...await listAll(c.env.SITES, `_sites/${from}/`), ...await listAll(c.env.SITES, `_visits/${from}/`)];
-  // Copy in bounded batches — sequential round trips would crawl on big accounts.
-  await mapBounded([...objs, ...flat], async (o) => {
-    const body = await c.env.SITES.get(o.key);
-    if (!body) return;
-    const [root] = o.key.split("/", 1);
-    const newKey = `${root}/${to}/${o.key.slice(`${root}/${from}/`.length)}`;
-    await c.env.SITES.put(newKey, body.body, { httpMetadata: body.httpMetadata, customMetadata: body.customMetadata });
-  });
-  await deleteKeys(c.env.SITES, [...objs, ...flat].map((o) => o.key));
-  await c.env.SITES.delete(userKey(from));
-  return c.json({ ok: true, from, to });
+// Encrypts the shares written before encryption at rest, a bounded number of R2
+// operations per call (MIGRATE_MAX_OPS). The console calls again with `after`
+// until it comes back null. Renaming moved to the owner (PATCH /account): an
+// encrypted file can't be copied without its key, and only the owner has it.
+api.post("/encrypt", async (c) => {
+  const body = await c.req.json<Record<string, unknown> | null>().catch(() => null);
+  const after = body?.after ?? null;
+  if (after !== null && typeof after !== "string") return c.json({ error: "after must be a string" }, 400);
+  if (!encryptionConfigured(c.env)) return c.json({ error: new EncryptionUnavailableError().message }, 503);
+  return c.json(await encryptLegacyShares(c.env, after, { left: MIGRATE_MAX_OPS }));
 });
 
 // A takedown also drops the share's pending uploads and whatever landed at

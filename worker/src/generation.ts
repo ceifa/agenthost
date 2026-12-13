@@ -13,6 +13,7 @@
 
 import { RECORD_TTL_MS } from "./config";
 import { sha256Hex } from "./ids";
+import { isGated } from "./crypto";
 import type { SiteMeta } from "./storage";
 
 export interface Gen {
@@ -43,7 +44,7 @@ export interface Hint {
 
 export const hintOf = (meta: SiteMeta): Hint => ({
   gen: meta.generation,
-  open: meta.public || !(meta.accessKey || meta.keyHash),
+  open: !isGated(meta),
   meta,
   at: Date.now(),
 });
@@ -69,7 +70,9 @@ export async function readHint(username: string, siteId: string): Promise<Hint |
 // too, so a reader near whoever changed it sees the change at once.
 export async function writeHint(username: string, siteId: string, meta: SiteMeta): Promise<void> {
   try {
-    // No access key is kept in a cache: the copy holds its hash, which the gate takes as well.
+    // No access key is kept in a cache: the copy holds its hash, which the gate
+    // takes as well. (An encrypted share's record holds no key to begin with,
+    // except a public one's.)
     const { accessKey, ...rest } = meta;
     const copy = accessKey ? { ...rest, keyHash: await sha256Hex(accessKey) } : meta;
     await caches.default.put(hintRequest(username, siteId), new Response(JSON.stringify(hintOf(copy)), {
