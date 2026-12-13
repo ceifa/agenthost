@@ -4,6 +4,11 @@
 # production (it is intentionally absent from wrangler.jsonc).
 DEV_MODE=1
 
+# Half of every key that encrypts a share (32 random bytes as hex:
+# `openssl rand -hex 32`). Required: without it nothing is published. Local R2
+# ignores SSE-C, so locally the files are stored in clear either way.
+ENCRYPTION_PEPPER=
+
 # Required only for exercising presigned uploads against a real R2 bucket.
 # Use bucket-scoped Object Read & Write credentials; never commit .dev.vars.
 R2_ACCOUNT_ID=

@@ -1,6 +1,6 @@
 <script>
   import User from "./User.svelte";
-  import { api, notice, flash, parseHost, ago } from "./lib.svelte.js";
+  import { api, post, notice, flash, parseHost, ago } from "./lib.svelte.js";
 
   let users = $state([]);
   let cursor = $state(null);
@@ -46,9 +46,35 @@
 
   function change(patch) {
     Object.assign(user, patch);
-    if (patch.username) {
-      search = "";
-      select(patch.username);
+  }
+
+  // Shares written before encryption at rest are encrypted a bounded batch per
+  // call; carry on from where each call stopped until none is left.
+  let migrating = $state(false);
+  async function encryptLegacy() {
+    migrating = true;
+    const total = { encrypted: 0, awaitingReader: 0, busy: 0, failed: [] };
+    try {
+      let after = null;
+      do {
+        const d = await post("/encrypt", { after });
+        total.encrypted += d.encrypted;
+        total.awaitingReader += d.awaitingReader;
+        total.busy += d.busy;
+        total.failed.push(...d.failed);
+        after = d.after;
+        flash(`Encrypting… ${total.encrypted} shares so far`);
+      } while (after !== null);
+      const rest = [
+        total.awaitingReader && `${total.awaitingReader} wait for a reader with the key`,
+        total.busy && `${total.busy} were busy, run again later`,
+        total.failed.length && `${total.failed.length} failed: ${total.failed.join(", ")}`,
+      ].filter(Boolean);
+      flash(`${total.encrypted} shares encrypted${rest.length ? "; " + rest.join("; ") : ""}`, total.failed.length > 0);
+    } catch (e) {
+      flash(e.message, true);
+    } finally {
+      migrating = false;
     }
   }
 
@@ -120,7 +146,13 @@
       {/key}
     {:else}
       <div class="blank">
-        <p>Pick an account on the left, or paste a site URL from an abuse report to find its owner.</p>
+        <div>
+          <p>Pick an account on the left, or paste a site URL from an abuse report to find its owner.</p>
+          <p class="migrate">
+            Shares written before encryption at rest keep their key in clear until encrypted.
+            <button disabled={migrating} onclick={encryptLegacy}>{migrating ? "Encrypting…" : "Encrypt them"}</button>
+          </p>
+        </div>
       </div>
     {/if}
   </main>
@@ -165,6 +197,8 @@
   main { min-width: 0; }
   .blank { display: grid; place-items: center; min-height: 60vh; padding: 32px; }
   .blank p { color: var(--dim); max-width: 26em; text-align: center; margin: 0; }
+  .blank .migrate { margin-top: 16px; font-size: 12.5px; }
+  .blank .migrate button { display: block; margin: 8px auto 0; }
 
   .notice { position: fixed; bottom: 20px; right: 20px; display: flex; gap: 14px; align-items: center; background: var(--fg); color: var(--bg); padding: 10px 16px; font-size: 14px; font-weight: 500; max-width: min(520px, calc(100vw - 40px)); }
   .notice.error { background: var(--red); color: #1c0806; }

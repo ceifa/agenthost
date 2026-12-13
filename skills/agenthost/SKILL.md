@@ -49,8 +49,12 @@ Bodies over ~100 MB are refused. Upload straight to storage, with the same path 
 curl -s -X POST -H "Authorization: Bearer $AGENTHOST_TOKEN" --data '{"bytes":757603783}' \
   https://agenthost.page/shares/demo/uploads/prepare/demo.mp4
 
-# 2. within 15 min
-curl -s --upload-file demo.mp4 '<uploadUrl>'
+# 2. within 15 min, with every header from uploadHeaders but content-length
+curl -s --upload-file demo.mp4 \
+  -H 'x-amz-server-side-encryption-customer-algorithm: AES256' \
+  -H 'x-amz-server-side-encryption-customer-key: <from uploadHeaders>' \
+  -H 'x-amz-server-side-encryption-customer-key-md5: <from uploadHeaders>' \
+  '<uploadUrl>'
 
 # 3. commit; without it the file is discarded after a day
 curl -s -X POST -H "Authorization: Bearer $AGENTHOST_TOKEN" \

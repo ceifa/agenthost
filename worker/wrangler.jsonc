@@ -30,7 +30,10 @@
     "run_worker_first": true
   },
   "observability": {
-    "enabled": true
+    "enabled": true,
+    // A share link carries its access key in ?k, half of what decrypts the
+    // share: request URLs reach the logs without their query string.
+    "redact_query_string": true
   },
   "routes": [
     { "pattern": "agenthost.page/*", "zone_name": "agenthost.page" },
@@ -58,13 +61,14 @@
     // access key and secret are Wrangler secrets (see DEPLOYING.md).
     "R2_ACCOUNT_ID": "bbf56797ad865faf9657cf6163324b0f",
     "R2_BUCKET_NAME": "agenthost-sites"
-    // Admin auth (ALLOWED_ADMIN_EMAIL, ACCESS_TEAM_DOMAIN, ACCESS_AUD) and R2
-    // signing credentials (R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY) are NOT set
+    // ENCRYPTION_PEPPER (required: without it nothing is published), admin auth
+    // (ALLOWED_ADMIN_EMAIL, ACCESS_TEAM_DOMAIN, ACCESS_AUD) and R2 signing
+    // credentials (R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY) are NOT set
     // here — they ship as Wrangler secrets
     // instead of repo config: `wrangler secret put <NAME>` (see DEPLOYING.md §4).
     // Secrets are read via env.* exactly like vars, survive `wrangler deploy`
     // untouched, and never live in the repo. While unset, the admin fails closed
-    // (403); the public publish/serve flow works without them.
+    // (403) and, without the pepper, publishing answers 503.
     // DEV_MODE is intentionally NOT set here — set it only in .dev.vars locally.
   }
   // Cloudflare Access (admin auth) is configured in the dashboard. Per-IP rate
