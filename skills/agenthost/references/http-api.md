@@ -18,7 +18,7 @@ Paths are relative to `https://agenthost.page/`. Every call sends `Authorization
 | `DELETE /shares/{id}/files/{path}` | Delete one file. |
 | `POST /shares/{id}/uploads/prepare/{path}` | Reserve a large-file upload. |
 | `POST /shares/{id}/uploads/complete/{path}` | Commit it. |
-| `PATCH /account` | `{"email": "you@example.com"}` sets a recovery/abuse contact. `{"username": "acme"}` renames the account (paid plans). |
+| `PATCH /account` | `{"email": "you@example.com"}` sets a recovery/abuse contact. |
 
 `id` is lowercased and reduced to `[a-z0-9_-]`, at most 32 characters: anything else, a dot included, becomes `-` (`report.md` is `report-md`). The response's `id` is the one to reuse.
 
@@ -51,13 +51,9 @@ Both answer:
 
 The reserved bytes count against the account until completed. A size mismatch deletes the upload; one never completed is discarded after a day. A `PUT` that replaces the share leaves uploads in flight alone.
 
-### Renaming the account
-
-`PATCH /account` with `{"username": "acme"}` (2–30 lowercase letters and digits, paid plans) moves every share to `https://acme-{id}.agenthost.page/` and answers `{ username, ownerToken }`: from then on the token is `acme.<secret>`, and links to the old addresses stop working. Their keys stay the same.
-
 ## Encryption
 
-Every file is stored encrypted under a key derived from the share's access key, which only its links carry, and a secret only the server holds. The server keeps neither the access key nor any key that opens the files: `GET /shares/{id}` gets the link back by opening a copy of the key sealed for your owner token. **Lose the owner token and the links, and nobody can open the share again.** A public share keeps its key in its record while it is public.
+Every file is stored encrypted under a key derived from the share's access key, which its links carry, and a secret only the server holds. Storage alone opens nothing: the share's record keeps no key in the clear, only a copy sealed for your account, which `GET /shares/{id}` opens to hand the link back. A public share keeps its key in its record while it is public.
 
 ## Reading a share
 
@@ -75,9 +71,9 @@ JSON `{ "error": "<message>" }`:
 |---|---|
 | 400 | Empty or unrecognized body, unsafe path, link in the tar, bad `id`, `mode` or JSON. |
 | 401 | Missing or malformed `Authorization`. |
-| 403 | Wrong owner token, a suspended account, deleting a share that was taken down, or renaming on the free plan. |
+| 403 | Wrong owner token, a suspended account, or deleting a share that was taken down. |
 | 404 | No such share, file or pending upload. |
-| 409 | Completing an upload whose file never arrived, a username taken, or two publishes creating the same share at once (publish again). |
+| 409 | Completing an upload whose file never arrived, or two publishes creating the same share at once (publish again). |
 | 413 | Out of account storage, over 1000 files, a file over 5 GB, or too many uploads pending on one share. |
 | 429 | Rate limited. Back off and retry. |
 | 503 | This server has large-file uploads or encryption switched off. |

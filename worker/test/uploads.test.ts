@@ -17,26 +17,29 @@ const r2 = {
 };
 
 describe("direct R2 upload signing", () => {
+  const sse = sseHeaders("ab".repeat(32));
+  const sseNames = "x-amz-server-side-encryption-customer-algorithm;x-amz-server-side-encryption-customer-key;x-amz-server-side-encryption-customer-key-md5";
+
   it("signs an exact-size PUT straight to the file's key in R2", async () => {
-    const signed = await signDirectUpload(r2 as Env, "sites/user/demo/video.mp4", { bytes: 757_603_783, expiresIn: 900 });
+    const signed = await signDirectUpload(r2 as Env, "sites/user/demo/video.mp4", { bytes: 757_603_783, expiresIn: 900, sse });
     const url = new URL(signed.url);
     expect(url.host).toBe("0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com");
     expect(url.pathname).toBe("/shares-bucket/sites/user/demo/video.mp4");
     expect(url.searchParams.get("X-Amz-Signature")).toMatch(/^[a-f0-9]{64}$/);
     // No content-disposition: the file opens inline unless a reader asks for ?download.
-    // Only the length: `curl -T` sets it, so the upload needs no header copied by hand.
-    expect(url.searchParams.get("X-Amz-SignedHeaders")).toBe("content-length;host");
-    expect(signed.headers).toEqual({ "content-length": "757603783" });
+    // The length, which `curl -T` sets, and the file's key, which R2 then insists on.
+    expect(url.searchParams.get("X-Amz-SignedHeaders")).toBe(`content-length;host;${sseNames}`);
+    expect(signed.headers).toEqual({ "content-length": "757603783", ...sse });
   });
 
   it("also signs a content type the caller forced", async () => {
-    const signed = await signDirectUpload(r2 as Env, "sites/user/demo/video.bin", { bytes: 4, contentType: "video/webm", expiresIn: 900 });
-    expect(new URL(signed.url).searchParams.get("X-Amz-SignedHeaders")).toBe("content-length;content-type;host");
-    expect(signed.headers).toEqual({ "content-length": "4", "content-type": "video/webm" });
+    const signed = await signDirectUpload(r2 as Env, "sites/user/demo/video.bin", { bytes: 4, contentType: "video/webm", expiresIn: 900, sse });
+    expect(new URL(signed.url).searchParams.get("X-Amz-SignedHeaders")).toBe(`content-length;content-type;host;${sseNames}`);
+    expect(signed.headers).toEqual({ "content-length": "4", "content-type": "video/webm", ...sse });
   });
 
   it("refuses a key the URL would rewrite, rather than sign another one", async () => {
-    await expect(signDirectUpload(r2 as Env, "sites/user/demo/a/./b.bin", { bytes: 4, expiresIn: 900 })).rejects.toThrow();
+    await expect(signDirectUpload(r2 as Env, "sites/user/demo/a/./b.bin", { bytes: 4, expiresIn: 900, sse })).rejects.toThrow();
   });
 });
 
@@ -65,7 +68,7 @@ describe("uploads into a share", () => {
     // A new share is encrypted: its record keeps no key, and R2 takes the file
     // only under the key signed into the URL, one that opens that file alone.
     expect(meta.keyCheck).toBe(testKeyCheck("demo", key));
-    expect(meta).not.toHaveProperty("accessKey");
+    expect(JSON.stringify(meta)).not.toContain(key);
     const ssec = await fileKey(await dekFor(f.env, "demo", key), "video.mp4");
     expect(body.uploadHeaders).toEqual({ "content-length": "4", ...sseHeaders(ssec) });
     expect(new URL(body.uploadUrl).searchParams.get("X-Amz-SignedHeaders")).toBe(
@@ -86,11 +89,11 @@ describe("uploads into a share", () => {
 
   it("commits a completed upload as a new generation and recounts the tree", async () => {
     const f = await fixture();
-    f.json("_sites/alice/demo", { generation: 3, bytes: 2, fileCount: 1, accessKey: "key", public: false, createdAt: 0, lastDeployAt: 0 });
-    f.records.set("sites/alice/demo/index.html", { body: "hi" });
+    await f.share("_sites/alice/demo", { generation: 3, bytes: 2, fileCount: 1, public: false, createdAt: 0, lastDeployAt: 0 });
+    await f.file("sites/alice/demo/index.html", "hi");
     await f.call("POST", "/shares/demo/uploads/prepare/media/video.mp4", { bytes: 4 });
     expect((await f.call("POST", "/shares/demo/uploads/complete/media/video.mp4")).status).toBe(409);
-    f.records.set("sites/alice/demo/media/video.mp4", { body: "data" });
+    await f.file("sites/alice/demo/media/video.mp4", "data");
     const res = await f.call("POST", "/shares/demo/uploads/complete/media/video.mp4");
     expect(await res.json()).toEqual({ url: "https://alice-demo.example.com/?k=key", id: "demo", path: "media/video.mp4", bytes: 6, fileCount: 2 });
     const meta = (await getMeta(f.bucket, "alice", "demo"))!;
@@ -109,9 +112,10 @@ describe("uploads into a share", () => {
 
   it("names the file only in the URL, encoded like any other path", async () => {
     const f = await fixture();
-    expect((await f.call("POST", "/shares/demo/uploads/prepare/m%C3%ADdia/v%C3%ADdeo%20%231.mp4", { bytes: 4 })).status).toBe(200);
+    const prepared = await f.call("POST", "/shares/demo/uploads/prepare/m%C3%ADdia/v%C3%ADdeo%20%231.mp4", { bytes: 4 });
+    const key = new URL((await prepared.json<{ url: string }>()).url).searchParams.get("k")!;
     expect((await getMeta(f.bucket, "alice", "demo"))!.pending).toHaveProperty(["mídia/vídeo #1.mp4"]);
-    f.records.set("sites/alice/demo/mídia/vídeo #1.mp4", { body: "data" });
+    await f.file("sites/alice/demo/mídia/vídeo #1.mp4", "data", key);
     const res = await f.call("POST", "/shares/demo/uploads/complete/m%C3%ADdia/v%C3%ADdeo%20%231.mp4");
     expect(await res.json()).toMatchObject({ path: "mídia/vídeo #1.mp4", bytes: 4, fileCount: 1 });
   });
@@ -144,8 +148,8 @@ describe("uploads into a share", () => {
   it("counts reservations against the account, replacing a file at the same path", async () => {
     const f = await fixture();
     f.json("_sites/alice/other", { generation: 1, bytes: LIMITS.free.perUser - 10, fileCount: 1, public: true, createdAt: 0, lastDeployAt: 0 });
-    f.json("_sites/alice/demo", { generation: 1, bytes: 6, fileCount: 1, accessKey: "key", public: false, createdAt: 0, lastDeployAt: 0 });
-    f.records.set("sites/alice/demo/a.bin", { body: "123456" });
+    await f.share("_sites/alice/demo", { generation: 1, bytes: 6, fileCount: 1, public: false, createdAt: 0, lastDeployAt: 0 });
+    await f.file("sites/alice/demo/a.bin", "123456");
     // Replacing a.bin frees its 6 bytes; 10 fit, 11 don't.
     expect((await f.call("POST", "/shares/demo/uploads/prepare/a.bin", { bytes: 11 })).status).toBe(413);
     expect((await f.call("POST", "/shares/demo/uploads/prepare/a.bin", { bytes: 10 })).status).toBe(200);
@@ -183,8 +187,8 @@ describe("uploads into a share", () => {
 
   it("sweeps uploads never completed, along with whatever landed", async () => {
     const f = await fixture();
-    f.json("_sites/alice/demo", {
-      generation: 1, bytes: 2, fileCount: 1, accessKey: "key", public: false, createdAt: 0, lastDeployAt: 1000,
+    await f.share("_sites/alice/demo", {
+      generation: 1, bytes: 2, fileCount: 1, public: false, createdAt: 0, lastDeployAt: 1000,
       pending: { "old.mp4": { bytes: 4, expiresAt: 1500 }, "new.mp4": { bytes: 4, expiresAt: 5000 } },
     });
     f.records.set("sites/alice/demo/index.html", { body: "hi" });

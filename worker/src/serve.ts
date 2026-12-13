@@ -7,8 +7,7 @@ import { AUTH_COOKIE_PREFIX, LEGACY_AUTH_COOKIE_PREFIX, CACHE_MAX_BYTES, RENDER_
 import { sha256Hex, clientIp, contentTypeFor, encodePath, shareUrl, siteHost } from "./ids";
 import { checkAccessKey, getCookies, PRIVATE_HEADERS, type KeyLogin } from "./auth";
 import { cacheSpace, committedFiles, getFile, getMeta, listAll, mapBounded, siteFileKey, sitePrefix, visitKey, type SiteMeta } from "./storage";
-import { encryptionConfigured, guessSealed, isEncrypted, isGated, keyMatches, publicKey, sameSealed, sealedFor, type Sealed } from "./crypto";
-import { encryptShare } from "./migrate";
+import { guessSealed, keyMatches, sameSealed, sealedFor, type Sealed } from "./crypto";
 import { renderDoc, homeDoc, loadDocIndexCached, readMarkdownSource, type LoadedDocIndex } from "./markdown";
 import { forgetHint, knownGen, readHint, trustedRecord, writeHint, type Gen, type Hint } from "./generation";
 import { shareWidget, liveScript, notFoundHtml, goneHtml, fileIndexHtml, STRIP_KEY_SCRIPT } from "./templates";
@@ -288,7 +287,7 @@ export function cacheKeyPath(
   gen: number,
   target: { kind: TargetKind; relPath: string },
   raw: boolean,
-  tag = "",
+  tag: string,
 ): string {
   const rendered = target.kind === "index" || (target.kind === "md" && !raw);
   const version = rendered ? `/r${RENDER_VERSION}` : "";
@@ -313,16 +312,6 @@ function recordVisit(env: Env, ctx: ExecutionContext, username: string, siteId: 
     await env.SITES.put(visitKey(username, siteId), "");
     await caches.default.put(marker, new Response(null, { headers: { "cache-control": `public, s-maxage=${DAY_MS / 1000}` } }));
   })().catch(() => visited.delete(id)));
-}
-
-// A share's migration runs once per isolate at a time; it is idempotent, so a
-// run cut short is finished by the next visit.
-const migrating = new Set<string>();
-function migrateOnce(env: Env, ctx: ExecutionContext, username: string, siteId: string, key: string): void {
-  const id = `${username}/${siteId}`;
-  if (migrating.has(id)) return;
-  migrating.add(id);
-  ctx.waitUntil(encryptShare(env, username, siteId, key).catch(() => {}).finally(() => migrating.delete(id)));
 }
 
 export async function handleSite(
@@ -388,12 +377,12 @@ export async function handleSite(
   const offered = [url.searchParams.get("k") ?? "", ...getCookies(req, cookieNames)].filter(Boolean);
   // Only for a request the share's last-seen record would let in: any at all
   // when it was open, else one offering the key that record recognises. That
-  // costs a hash or an HMAC and no I/O. What it reads the files with comes
+  // costs an HMAC and no I/O. What it reads the files with comes
   // from that record too.
   const promising = async (seen: Hint): Promise<Sealed | null> => {
     const meta = seen.meta;
     if (!meta || meta.tombstone) return null;
-    if (!isGated(meta)) return sealedFor(env, siteId, meta, publicKey(meta));
+    if (meta.public) return sealedFor(env, siteId, meta, meta.openKey!);
     for (const key of offered) {
       if (await keyMatches(env, siteId, meta, key)) return sealedFor(env, siteId, meta, key);
     }
@@ -405,7 +394,7 @@ export async function handleSite(
   // junk key would buy a listing for the price of a request. Its files it can't
   // buy at all: R2 refuses to read them under a key that isn't the share's.
   const aheadSealed = !readable ? null : hint ? await promising(hint).catch(() => null)
-    : offered.length > 0 && encryptionConfigured(env) && (await env.ACCESS_LIMITER.limit({ key: `${clientIp(req)}:ahead` })).success
+    : offered.length > 0 && (await env.ACCESS_LIMITER.limit({ key: `${clientIp(req)}:ahead` })).success
       ? await guessSealed(env, siteId, offered[0]!)
       : null;
   if (aheadSealed) {
@@ -446,7 +435,7 @@ export async function handleSite(
   const verdict = async (meta: SiteMeta | null, fresh: boolean): Promise<Response | { meta: SiteMeta; key: string | null; login: KeyLogin | null }> => {
     if (!meta) return htmlResponse(notFoundHtml(), 404);
     if (meta.tombstone) return htmlResponse(goneHtml(), 410);
-    if (!isGated(meta)) return { meta, key: null, login: null };
+    if (meta.public) return { meta, key: null, login: null };
     const gate = await checkAccessKey(req, env, {
       matches: key => keyMatches(env, siteId, meta, key), label: siteId, cookieNames, limiterKey: `${username}-${siteId}`, throttle: fresh,
     });
@@ -477,15 +466,11 @@ export async function handleSite(
   const gated = key !== null;
   let sealed: Sealed;
   try {
-    sealed = await sealedFor(env, siteId, meta, gated ? key : publicKey(meta));
+    sealed = await sealedFor(env, siteId, meta, gated ? key : meta.openKey!);
   } catch (error) {
     dropAhead();
     throw error;
   }
-  // A share from before encryption is encrypted the first time someone who
-  // holds its key opens it.
-  const legacyKey = key ?? meta.accessKey;
-  if (!isEncrypted(meta) && legacyKey && encryptionConfigured(env)) migrateOnce(env, ctx, username, siteId, legacyKey);
 
   const share = shareUrl(host, key);
   const live = versionTag(gen);
@@ -558,10 +543,8 @@ export async function handleSite(
   const serveHtmlCached = async (produce: () => Promise<BodyInit | null>): Promise<Response> => {
     // The body also depends on our decoration and the current access policy.
     // Authorization runs before evaluating this validator. No key is stored in
-    // a shared cache entry or exposed in an ETag. The key goes in as its hash,
-    // all a record copy from the edge cache has, so both agree on the ETag.
-    const keyHash = meta.keyCheck ?? (meta.accessKey ? await sha256Hex(meta.accessKey) : meta.keyHash);
-    const etag = `W/"${await sha256Hex(JSON.stringify([versionTag(gen), target.relPath, host, meta.public, keyHash, meta.lastDeployAt]))}"`;
+    // a shared cache entry or exposed in an ETag: the key goes in as keyCheck.
+    const etag = `W/"${await sha256Hex(JSON.stringify([versionTag(gen), target.relPath, host, meta.public, meta.keyCheck, meta.lastDeployAt]))}"`;
     // A login always gets the page: a 304 would reuse a copy that may predate the key.
     const matches = !login && (req.method === "GET" || req.method === "HEAD") && etagMatches(req.headers.get("if-none-match"), etag);
     if (matches || req.method === "HEAD") {
@@ -710,7 +693,7 @@ export async function handleSite(
 export async function warmShare(env: Env, ctx: ExecutionContext, username: string, siteId: string, meta: SiteMeta, key: string | null, paths: string[]): Promise<void> {
   const host = siteHost(username, siteId, env.APEX_HOST);
   const headers = new Headers();
-  if (isGated(meta) && key) headers.set("cookie", `${AUTH_COOKIE_PREFIX}${siteId}=${key}`);
+  if (!meta.public && key) headers.set("cookie", `${AUTH_COOKIE_PREFIX}${siteId}=${key}`);
   await mapBounded(["", ...paths], async path => {
     try {
       const res = await handleSite(new Request(`https://${host}/${encodePath(path)}`, { headers }), env, ctx, username, siteId, host);

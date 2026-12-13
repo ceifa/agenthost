@@ -15,7 +15,7 @@ function fixture() {
 }
 
 describe("admin request bodies", () => {
-  it.each(["plan", "takedown"])("answers a malformed %s body with 400, not a crash", async (path) => {
+  it.each(["plan", "rename", "takedown"])("answers a malformed %s body with 400, not a crash", async (path) => {
     const f = fixture();
     for (const body of ["{not json", "[]", "null", "{}"]) {
       const res = await f.post(path, body);
@@ -38,7 +38,8 @@ describe("account list", () => {
     for (const name of ["alice", "bob", "carol", "dan"]) f.json(`_users/${name}`, user);
     // Owners outside the page and a second LIST page around it.
     for (const name of ["aaron", "alice", "amy", "anna", "dave"]) f.records.set(`sites/${name}/docs/index.html`, { body: "x" });
-    f.json("_sites/alice/docs", { generation: 1 });
+    await f.share("_sites/alice/docs", { generation: 1, public: false }, "key", user.tokenHash);
+    await f.file("sites/alice/docs/index.html", "hi");
     f.records.set("sites/carol/old/index.html", { body: "x" });
     f.records.set("sites/dan/video/demo.mp4", { body: "x" });
     const flags = async (cursor = "") => {
@@ -93,3 +94,37 @@ describe("admin page loading", () => {
   });
 });
 
+describe("rename", () => {
+  it("stops the old name publishing before it copies the account", async () => {
+    const f = fixture();
+    await f.share("_sites/alice/docs", { generation: 1, public: false }, "key", user.tokenHash);
+    await f.file("sites/alice/docs/index.html", "hi");
+    let suspendedDuringCopy: boolean | undefined;
+    const get = f.get.getMockImplementation()!;
+    f.get.mockImplementation(async (key: string, opts?: R2GetOptions) => {
+      suspendedDuringCopy ??= (await getUser(f.bucket, "alice"))?.suspended;
+      return get(key, opts);
+    });
+    expect((await f.post("rename", JSON.stringify({ from: "alice", to: "bob" }))).status).toBe(200);
+    expect(suspendedDuringCopy).toBe(true);
+    expect(await getUser(f.bucket, "bob")).toEqual(user);
+    expect(f.records.has("_users/alice")).toBe(false);
+  });
+
+  it("does not overwrite an account that takes the name after it was checked", async () => {
+    const f = fixture();
+    f.json("_users/bob", { ...user, tokenHash: "bob" });
+    const head = f.head.getMockImplementation()!;
+    let first = true;
+    f.head.mockImplementation(async (key: string) => {
+      if (key === "_users/bob" && first) {
+        first = false;
+        return null;
+      }
+      return head(key);
+    });
+    expect((await f.post("rename", JSON.stringify({ from: "alice", to: "bob" }))).status).toBe(409);
+    expect((await getUser(f.bucket, "bob"))!.tokenHash).toBe("bob");
+    expect(await getUser(f.bucket, "alice")).toEqual(user);
+  });
+});

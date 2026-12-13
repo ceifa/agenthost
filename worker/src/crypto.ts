@@ -13,11 +13,11 @@
 // The DEK comes from the share's first key, its root. A rotation mints a new
 // access key and seals the root under it (rootKey), so rotating stays one
 // record write while old links stop working. The owner gets the current key
-// back by opening ownerKey with its token.
+// back from ownerKey, sealed under the pepper and the owner token's hash.
 
 import { createHash } from "node:crypto";
 import type { Env } from "./env";
-import { sha256Hex, timingSafeEqual } from "./ids";
+import { timingSafeEqual } from "./ids";
 import type { SiteMeta } from "./storage";
 
 export class EncryptionUnavailableError extends Error {
@@ -51,7 +51,7 @@ export function encryptionConfigured(env: Env): boolean {
   }
 }
 
-type Label = "check" | "dek" | "cache" | "root" | "owner" | "legacy";
+type Label = "check" | "dek" | "cache" | "root" | "owner";
 
 // Neither part contains a NUL: site ids are [a-z0-9_-] and secrets are printable.
 async function prf(env: Env, label: Label, siteId: string, secret: string): Promise<Uint8Array> {
@@ -92,27 +92,17 @@ async function open(key: CryptoKey, aad: string, sealed: string): Promise<string
 export const sealRoot = async (env: Env, siteId: string, key: string, root: string) => seal(await aead(env, "root", siteId, key), siteId, root);
 const openRoot = async (env: Env, siteId: string, key: string, sealed: string) => open(await aead(env, "root", siteId, key), siteId, sealed);
 
-// The current access key, sealed for the owner token's secret.
-export const sealForOwner = async (env: Env, siteId: string, ownerSecret: string, key: string) => seal(await aead(env, "owner", siteId, ownerSecret), siteId, key);
-
-// A migrated share's key, sealed under the pepper alone until its owner next
-// writes to it; only the migration produces these (the owner's secret was not there).
-export const sealLegacy = async (env: Env, siteId: string, key: string) => seal(await aead(env, "legacy", siteId, ""), siteId, key);
-
-export const isEncrypted = (meta: SiteMeta) => meta.keyCheck !== undefined;
+// The current access key, sealed for its owner. Under the token's hash, not its
+// secret: whatever holds the pepper and the bucket opens it, as it could
+// search out the key from keyCheck anyway, one share at a time.
+const sealForOwner = async (env: Env, siteId: string, tokenHash: string, key: string) => seal(await aead(env, "owner", siteId, tokenHash), siteId, key);
 
 // How a share's files are read and written once a request holds its key.
-// plain: a share from before encryption, stored in clear, whose cache keys
-// stay as they were (tag ""); its dek, when the key is known, is what the
-// migration encrypts it under, for a file it has already copied.
-export interface Sealed { dek: string | null; tag: string; plain?: boolean }
-export const PLAIN: Sealed = { dek: null, tag: "", plain: true };
+export interface Sealed { dek: string; tag: string }
 
 // For a holder of `key`, the share's current access key (already checked by the caller).
-export async function sealedFor(env: Env, siteId: string, meta: SiteMeta, key: string | null): Promise<Sealed> {
-  if (!isEncrypted(meta)) return key === null || !encryptionConfigured(env) ? PLAIN : { ...PLAIN, dek: await dekFor(env, siteId, key) };
-  if (key === null) throw new Error("an encrypted share needs its key");
-  const root = meta.rootKey ? await openRoot(env, siteId, key, meta.rootKey) : key;
+export async function sealedFor(env: Env, siteId: string, meta: SiteMeta, key: string): Promise<Sealed> {
+  const root = await rootOf(env, siteId, meta, key);
   const [dek, tag] = await Promise.all([dekFor(env, siteId, root), cacheTag(env, siteId, key)]);
   return { dek, tag };
 }
@@ -125,58 +115,37 @@ export async function guessSealed(env: Env, siteId: string, key: string): Promis
   return { dek, tag };
 }
 
-// Whether `key` is the share's current access key, whichever scheme the record uses.
+// Whether `key` is the share's current access key.
 export async function keyMatches(env: Env, siteId: string, meta: SiteMeta, key: string): Promise<boolean> {
-  if (meta.keyCheck !== undefined) return timingSafeEqual(await keyCheck(env, siteId, key), meta.keyCheck);
-  if (meta.accessKey !== undefined) return timingSafeEqual(key, meta.accessKey);
-  return meta.keyHash !== undefined && timingSafeEqual(await sha256Hex(key), meta.keyHash);
+  return timingSafeEqual(await keyCheck(env, siteId, key), meta.keyCheck);
 }
 
-// Whether readers need a key: a private share with one.
-export const isGated = (meta: SiteMeta) => !meta.public && !!(meta.accessKey || meta.keyHash || meta.keyCheck);
+export const sameSealed = (a: Sealed, b: Sealed) => a.dek === b.dek && a.tag === b.tag;
 
-// The key the share is read with by everyone, while it is public.
-export const publicKey = (meta: SiteMeta) => meta.openKey ?? meta.accessKey ?? null;
-
-export const sameSealed = (a: Sealed, b: Sealed) => a.dek === b.dek && a.tag === b.tag && !!a.plain === !!b.plain;
-
-// The share's current access key as its owner gets it back, or null when the
-// record no longer has it (a share from before keys were stored).
-export async function ownerAccessKey(env: Env, siteId: string, meta: SiteMeta, ownerSecret: string): Promise<string | null> {
-  if (meta.openKey) return meta.openKey;
-  if (meta.ownerKey) return open(await aead(env, "owner", siteId, ownerSecret), siteId, meta.ownerKey);
-  if (meta.legacyKey) return open(await aead(env, "legacy", siteId, ""), siteId, meta.legacyKey);
-  return meta.accessKey ?? null;
+// The share's current access key, as its owner gets it back.
+export async function ownerAccessKey(env: Env, siteId: string, meta: SiteMeta, tokenHash: string): Promise<string> {
+  return meta.openKey ?? open(await aead(env, "owner", siteId, tokenHash), siteId, meta.ownerKey);
 }
 
-// The record fields of an encrypted share whose current key is `key` and root `root`.
-export async function keyFields(env: Env, siteId: string, ownerSecret: string, key: string, root: string, isPublic: boolean): Promise<Pick<SiteMeta, "keyCheck" | "ownerKey" | "rootKey" | "openKey">> {
+// The key fields of a share record whose current key is `key` and root `root`.
+export async function keyFields(env: Env, siteId: string, tokenHash: string, key: string, root: string, isPublic: boolean): Promise<Pick<SiteMeta, "keyCheck" | "ownerKey" | "rootKey" | "openKey">> {
   const [check, ownerKey, rootKey] = await Promise.all([
     keyCheck(env, siteId, key),
-    sealForOwner(env, siteId, ownerSecret, key),
+    sealForOwner(env, siteId, tokenHash, key),
     root === key ? undefined : sealRoot(env, siteId, key, root),
   ]);
   return { keyCheck: check, ownerKey, ...(rootKey ? { rootKey } : {}), ...(isPublic ? { openKey: key } : {}) };
 }
 
-// The root key of an encrypted share, from its current key.
+// The root key of a share, from its current key.
 export async function rootOf(env: Env, siteId: string, meta: SiteMeta, key: string): Promise<string> {
   return meta.rootKey ? openRoot(env, siteId, key, meta.rootKey) : key;
 }
 
-// Without the key fields of any previous scheme.
-export function withoutKeys(meta: SiteMeta): SiteMeta {
-  const { accessKey: _a, keyHash: _h, keyCheck: _c, ownerKey: _o, legacyKey: _l, rootKey: _r, openKey: _p, ...rest } = meta;
+// Without its key fields, to set new ones.
+export function withoutKeys(meta: SiteMeta): Omit<SiteMeta, "keyCheck" | "ownerKey" | "rootKey" | "openKey"> {
+  const { keyCheck: _c, ownerKey: _o, rootKey: _r, openKey: _p, ...rest } = meta;
   return rest;
-}
-
-// A migrated share's key moves from the pepper-only seal to the owner's, the
-// first time its owner writes. Anything else is returned as is.
-export async function claimLegacy(env: Env, siteId: string, meta: SiteMeta, ownerSecret: string): Promise<SiteMeta> {
-  if (!meta.legacyKey) return meta;
-  const key = await ownerAccessKey(env, siteId, meta, ownerSecret);
-  const { legacyKey: _, ...rest } = meta;
-  return { ...rest, ownerKey: await sealForOwner(env, siteId, ownerSecret, key!) };
 }
 
 // Each file gets its own SSE-C key, from the share's DEK and its path in the

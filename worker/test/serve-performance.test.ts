@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { TEST_PEPPER, testKeyCheck } from "./test-bucket";
+import { TEST_PEPPER, testCacheTag, testKeyCheck } from "./test-bucket";
 import { handleSite, cacheKeyPath, warmShare } from "../src/serve";
-import { sha256Hex } from "../src/ids";
 import { CACHE_MAX_BYTES, RECORD_TTL_MS, RENDER_VERSION } from "../src/config";
 import { writeHint } from "../src/generation";
 import type { Env } from "../src/env";
@@ -9,9 +8,14 @@ import type { SiteMeta } from "../src/storage";
 
 const prefix = "sites/u/docs/";
 const controlKeys = ["_sites/u/docs"];
+// The cache space of the fixture's share while it is public.
+const TAG = testCacheTag("docs", "open");
 
 function fixture(files: Record<string, string>, types: Record<string, string> = {}) {
-  const meta: Omit<SiteMeta, "bytes" | "fileCount" | "createdAt"> = { generation: 1, lastDeployAt: 1, public: true, tombstone: false };
+  // Public, so read under the key it keeps open while it is.
+  const meta: Omit<SiteMeta, "bytes" | "fileCount" | "createdAt"> = {
+    generation: 1, lastDeployAt: 1, public: true, tombstone: false, openKey: "open", keyCheck: testKeyCheck("docs", "open"), ownerKey: "",
+  };
   const objects = new Map(Object.entries(files).map(([path, body]) => [prefix + path, body]));
   const cacheEntries = new Map<string, Response>();
   const pending: Promise<unknown>[] = [];
@@ -89,7 +93,7 @@ function fixture(files: Record<string, string>, types: Record<string, string> = 
   };
   // Makes the share private under `k`, encrypted as every share is now.
   const key = (k: string) => {
-    delete meta.accessKey;
+    delete meta.openKey;
     meta.keyCheck = testKeyCheck("docs", k);
   };
   return { meta, objects, bucket, cache, cacheEntries, limiter, env, ctx, request, settle, warm, lapse, seen, key };
@@ -192,14 +196,14 @@ describe("serving I/O budgets", () => {
     f.meta.generation = 2;
     await f.lapse();
     expect(await (await f.request()).text()).toContain("New home");
-    expect(f.bucket.get).toHaveBeenCalledWith(prefix + "index.html", undefined);
+    expect(f.bucket.get).toHaveBeenCalledWith(prefix + "index.html", { ssecKey: expect.any(String) });
     await f.settle();
   });
 
   it("rebuilds a Markdown body when the route survives body-cache eviction", async () => {
     const f = fixture({ "README.md": "# Home", "next.md": "# Next" });
     await f.warm();
-    f.cacheEntries.delete(cacheKeyPath("u", "docs", 1, { kind: "md", relPath: "README.md" }, false));
+    f.cacheEntries.delete(cacheKeyPath("u", "docs", 1, { kind: "md", relPath: "README.md" }, false, TAG));
     const html = await (await f.request()).text();
     expect(html).toContain("Home");
     expect(html).toContain('href="/next.md"');
@@ -231,8 +235,8 @@ describe("serving I/O budgets", () => {
     await f.settle();
 
     // Evicting both the body and doc-index caches still overlaps the R2 GET and LIST.
-    f.cacheEntries.delete(cacheKeyPath("u", "docs", 1, { kind: "md", relPath: "guide.md" }, false));
-    f.cacheEntries.delete(`https://as-doc-index.internal/u/docs/g1/r${RENDER_VERSION}`);
+    f.cacheEntries.delete(cacheKeyPath("u", "docs", 1, { kind: "md", relPath: "guide.md" }, false, TAG));
+    f.cacheEntries.delete(`https://as-doc-index.internal/u/docs/${TAG}/g1/r${RENDER_VERSION}`);
     vi.clearAllMocks();
     let releaseRebuild!: () => void;
     const rebuildGate = new Promise<void>(resolve => (releaseRebuild = resolve));
@@ -727,8 +731,8 @@ describe("work started while the record is read", () => {
     await f.settle();
     expect(contentReads(f)).toEqual(["app.css"]);
     expect(stored(f).filter(url => url.includes("app.css")).sort()).toEqual([
-      "https://as-cache.internal/u/docs/g2/app.css",
-      `https://as-routes.internal/u/docs/g2/r${RENDER_VERSION}/app.css`,
+      `https://as-cache.internal/u/docs/${TAG}/g2/app.css`,
+      `https://as-routes.internal/u/docs/${TAG}/g2/r${RENDER_VERSION}/app.css`,
     ]);
   });
 
@@ -846,7 +850,7 @@ describe("the record this location keeps", () => {
     await (await f.request("/app.css")).text();
     await f.settle();
     expect(f.bucket.head).not.toHaveBeenCalled();
-    expect([...f.cacheEntries.keys()]).toContain("https://as-cache.internal/u/docs/g2/app.css");
+    expect([...f.cacheEntries.keys()]).toContain(`https://as-cache.internal/u/docs/${TAG}/g2/app.css`);
   });
 
   it("leaves what was just published ready for its first reader", async () => {
@@ -878,7 +882,7 @@ describe("streamed HTML", () => {
     if (cached) {
       const original = f.cache.match.getMockImplementation()!;
       f.cache.match.mockImplementation(async (req) =>
-        req.url === cacheKeyPath("u", "docs", 1, { kind: "html", relPath: "index.html" }, false)
+        req.url === cacheKeyPath("u", "docs", 1, { kind: "html", relPath: "index.html" }, false, TAG)
           ? new Response(stream) : original(req));
     } else {
       const original = f.bucket.get.getMockImplementation()!;
@@ -917,7 +921,7 @@ describe("static conditional cache requests", () => {
     await f.warm("/app.css");
     const original = f.cache.match.getMockImplementation()!;
     f.cache.match.mockImplementation(async (req) => {
-      if (req.url === cacheKeyPath("u", "docs", 1, { kind: "static", relPath: "app.css" }, false)) {
+      if (req.url === cacheKeyPath("u", "docs", 1, { kind: "static", relPath: "app.css" }, false, TAG)) {
         expect(Object.fromEntries(req.headers)).toEqual(headers);
         return new Response(body, { status, headers: { "cache-control": "public, max-age=31536000" } });
       }
@@ -935,7 +939,7 @@ describe("static conditional cache requests", () => {
   it("stores length and modification time for native cache range/validator support", async () => {
     const f = fixture({ "app.css": "body{}" });
     await f.warm("/app.css");
-    const cached = f.cacheEntries.get(cacheKeyPath("u", "docs", 1, { kind: "static", relPath: "app.css" }, false))!;
+    const cached = f.cacheEntries.get(cacheKeyPath("u", "docs", 1, { kind: "static", relPath: "app.css" }, false, TAG))!;
     expect(cached.headers.get("content-length")).toBe("6");
     expect(cached.headers.get("last-modified")).toBe("Thu, 01 Jan 2026 00:00:00 GMT");
     expect(cached.headers.get("etag")).toBe('"fixture-etag"');
@@ -944,7 +948,7 @@ describe("static conditional cache requests", () => {
   it("preserves conditional R2 options when the body cache misses", async () => {
     const f = fixture({ "app.css": "body{}" });
     await f.warm("/app.css");
-    f.cacheEntries.delete(cacheKeyPath("u", "docs", 1, { kind: "static", relPath: "app.css" }, false));
+    f.cacheEntries.delete(cacheKeyPath("u", "docs", 1, { kind: "static", relPath: "app.css" }, false, TAG));
     await (await f.request("/app.css", { "if-none-match": '"old"' })).text();
     const [, opts] = f.bucket.get.mock.calls.find(([key]) => key === prefix + "app.css")!;
     expect((opts as { onlyIf: Headers }).onlyIf.get("if-none-match")).toBe('"old"');
@@ -957,7 +961,7 @@ describe("static conditional cache requests", () => {
   ])("falls back to R2 when a legacy cache entry lacks $missing", async ({ header, value, missing }) => {
     const f = fixture({ "app.css": "body{}" });
     await f.warm("/app.css");
-    const cached = f.cacheEntries.get(cacheKeyPath("u", "docs", 1, { kind: "static", relPath: "app.css" }, false))!;
+    const cached = f.cacheEntries.get(cacheKeyPath("u", "docs", 1, { kind: "static", relPath: "app.css" }, false, TAG))!;
     cached.headers.delete(missing);
     await (await f.request("/app.css", { [header]: value })).text();
     expect(f.bucket.get.mock.calls.some(([key]) => key === prefix + "app.css")).toBe(true);
@@ -1039,18 +1043,6 @@ describe("shares without a page of their own", () => {
     expect(await (await f.request("/big.bin")).text()).toBe("x");
     await f.settle();
     expect(f.cache.put.mock.calls.map(([req]) => (req as Request).url).filter(u => u.includes("as-cache"))).toEqual([]);
-  });
-
-  it("still admits readers holding a key minted before keys were stored", async () => {
-    const f = fixture({ "index.html": "<body>Old link</body>" });
-    f.meta.public = false;
-    f.meta.keyHash = await sha256Hex("legacy");
-    expect((await f.request()).status).toBe(401);
-    const login = await f.request("/?k=legacy");
-    expect(login.status).toBe(200);
-    expect(login.headers.get("set-cookie")).toContain("as_auth_docs=legacy");
-    expect((await f.request("/", { cookie: "as_auth_docs=legacy" })).status).toBe(200);
-    await f.settle();
   });
 });
 

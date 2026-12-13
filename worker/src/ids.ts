@@ -128,10 +128,6 @@ export const shareUrl = (host: string, key?: string | null) => `https://${host}/
 // Share files are stored under decoded paths; every URL to one re-encodes each segment.
 export const encodePath = (path: string) => path.split("/").map(encodeURIComponent).join("/");
 
-// The link to hand a human: keyed unless the share is public.
-export const metaUrl = (host: string, meta: { public: boolean; accessKey?: string }) =>
-  shareUrl(host, meta.public ? null : meta.accessKey);
-
 // The first 64 bits of an IPv6 address, or null if it doesn't parse as one.
 function ipv6Network(ip: string): string | null {
   const halves = ip.split("::");

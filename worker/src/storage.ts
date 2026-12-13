@@ -6,21 +6,16 @@ import { forgetHint, writeHint } from "./generation";
 import { fileKey, type Sealed } from "./crypto";
 
 // A share: one tree of files on its own subdomain. Written only through
-// updateMeta, never as a plain put. An encrypted share (keyCheck set) keeps no
-// key that opens its files, only seals of it (crypto.ts).
+// updateMeta, never as a plain put. It keeps no key that opens its files, only
+// seals of one (crypto.ts).
 export interface SiteMeta {
   generation: number;
   createdAt: number;
   lastDeployAt: number;
   bytes: number;
   fileCount: number;
-  // A share from before encryption, stored in clear: its key as is, or the
-  // sha256 of one minted before keys were stored.
-  accessKey?: string;
-  keyHash?: string;
-  keyCheck?: string; // recognises the current key; set on every encrypted share
-  ownerKey?: string; // the current key, sealed for the owner token
-  legacyKey?: string; // the current key of a migrated share, sealed under the pepper until its owner writes
+  keyCheck: string; // recognises the current key
+  ownerKey: string; // the current key, sealed for the owner
   rootKey?: string; // the key the files are encrypted under, sealed with the current one (after a rotation)
   openKey?: string; // the current key in clear, only while the share is public
   public: boolean;
@@ -50,7 +45,7 @@ export const visitKey = (u: string, s: string) => `_visits/${u}/${s}`;
 // Where a share's entries live in the edge caches. An encrypted share's carry a
 // tag only its key derives (crypto.ts cacheTag), so a request without the key
 // cannot address them, whatever the code in front of the cache gets wrong.
-export const cacheSpace = (username: string, siteId: string, tag: string) => `${username}/${siteId}${tag ? `/${tag}` : ""}`;
+export const cacheSpace = (username: string, siteId: string, tag: string) => `${username}/${siteId}/${tag}`;
 
 // The live-reload probe answers /_gen, so a published file there could never be served.
 export const RESERVED_FILE = (path: string) => path === "_gen";
@@ -77,32 +72,16 @@ async function putJson(b: R2Bucket, key: string, value: unknown, onlyIf?: R2Cond
   return stored !== null;
 }
 
-// R2 refuses an SSE-C read whose key doesn't match how the object was stored:
-// Access Denied (10003) for a wrong key, 10034 for a key on a plain object or
-// none on an encrypted one.
-const SSE_MISMATCH = /\(10034\)/;
-
-// The SSE-C key of a share file, by its R2 key (`sites/{u}/{s}/{path}`); null
-// for a share stored in clear. The path within the share, not the R2 key,
-// goes into it, so a rename that moves the files keeps their keys.
-export async function fileSsec(sealed: Sealed, key: string): Promise<string | null> {
-  return sealed.dek ? fileKey(sealed.dek, key.split("/").slice(3).join("/")) : null;
+// The SSE-C key of a share file, by its R2 key (`sites/{u}/{s}/{path}`). The
+// path within the share, not the R2 key, goes into it, so a rename that moves
+// the files keeps their keys.
+export function fileSsec(sealed: Sealed, key: string): Promise<string> {
+  return fileKey(sealed.dek, key.split("/").slice(3).join("/"));
 }
 
-// A share file, read under its key. A file can briefly be in the other state
-// than its record says: the migration encrypts a share's files before it flips
-// the record, and a publish that raced it may have written one in clear. Then
-// the file is read the way it was stored.
+// A share file, read under its key.
 export async function getFile(b: R2Bucket, key: string, sealed: Sealed, options?: R2GetOptions): Promise<R2ObjectBody | R2Object | null> {
-  const ssecKey = await fileSsec(sealed, key);
-  const encrypted = { ...options, ssecKey: ssecKey ?? undefined };
-  const [first, second] = sealed.plain ? [options, encrypted] : [encrypted, options];
-  try {
-    return await b.get(key, first);
-  } catch (error) {
-    if (!ssecKey || !SSE_MISMATCH.test(String(error))) throw error;
-    return b.get(key, second);
-  }
+  return b.get(key, { ...options, ssecKey: await fileSsec(sealed, key) });
 }
 
 export const getMeta = (b: R2Bucket, u: string, s: string) => getJson<SiteMeta>(b, metaKey(u, s));

@@ -5,8 +5,8 @@ import { handleSite } from "../src/serve";
 import { handlePublish } from "../src/publish";
 import { getMeta, getUser } from "../src/storage";
 import { sha256Hex } from "../src/ids";
-import { dekFor, fileKey, keyMd5 } from "../src/crypto";
-import { testBucket, testKeyCheck } from "./test-bucket";
+import { dekFor } from "../src/crypto";
+import { testBucket } from "./test-bucket";
 import { tar } from "./test-tar";
 import type { Env } from "../src/env";
 
@@ -31,9 +31,9 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-async function fixture(plan: "free" | "paid" = "free") {
+async function fixture() {
   const f = testBucket();
-  f.json("_users/alice", { tokenHash: await sha256Hex("owner"), plan, createdAt: 0 });
+  f.json("_users/alice", { tokenHash: await sha256Hex("owner"), plan: "free", createdAt: 0 });
   const env = { ...f.env, ACCESS_LIMITER: { limit: async () => ({ success: true }) } } as Env;
   const pending: Promise<unknown>[] = [];
   const ctx = { waitUntil: (p: Promise<unknown>) => pending.push(p) } as unknown as ExecutionContext;
@@ -125,97 +125,31 @@ describe("an encrypted share", () => {
   });
 });
 
-describe("a share from before encryption", () => {
-  const legacy = { generation: 1, public: false, bytes: 7, fileCount: 2, createdAt: 0, lastDeployAt: 0 };
-  async function legacyFixture(meta: Record<string, unknown>) {
-    const f = await fixture();
-    f.json("_sites/alice/docs", { ...legacy, ...meta });
-    f.records.set("sites/alice/docs/index.html", { body: "<p>old</p>", httpMetadata: { contentType: "text/html" } });
-    f.records.set("sites/alice/docs/a.css", { body: "a{}" });
-    return f;
-  }
-  const admin = (env: Env, after: string | null = null) => handleAdmin(new Request("http://localhost/admin/api/encrypt", {
-    method: "POST", body: JSON.stringify({ after }), headers: { "content-type": "application/json" },
-  }), env).then(res => res.json<Record<string, unknown>>());
-
-  it("is encrypted by the admin under the key its links carry", async () => {
-    const f = await legacyFixture({ accessKey: "oldkey1234" });
-    expect(await admin(f.env)).toMatchObject({ encrypted: 1, awaitingReader: 0, busy: 0, failed: [], after: null });
-    const meta = (await getMeta(f.bucket, "alice", "docs"))!;
-    expect(meta).not.toHaveProperty("accessKey");
-    expect(meta.keyCheck).toBe(testKeyCheck("docs", "oldkey1234"));
-    const dek = await dekFor(f.env, "docs", "oldkey1234");
-    expect(f.records.get("sites/alice/docs/a.css")!.ssecKeyMd5).toBe(keyMd5(await fileKey(dek, "a.css")));
-    // The old link still opens it, and its owner still gets the link back.
-    expect((await f.open("/?k=oldkey1234")).text).toContain("old");
-    expect((await f.call("GET", "/shares/docs")).body.url).toBe("https://alice-docs.example.com/?k=oldkey1234");
-    // The key sealed under the pepper alone moves under the owner's token at the first write.
-    expect(meta.legacyKey).toBeDefined();
-    await f.publish([{ name: "index.html", body: "<p>new</p>" }]);
-    const claimed = (await getMeta(f.bucket, "alice", "docs"))!;
-    expect(claimed).not.toHaveProperty("legacyKey");
-    expect(claimed.ownerKey).toBeDefined();
-    expect((await f.open("/?k=oldkey1234")).text).toContain("new");
-    expect((await admin(f.env)).encrypted).toBe(0);
-  });
-
-  it("waits for a reader when only the key's hash was kept, and is encrypted on that reader's visit", async () => {
-    const f = await legacyFixture({ keyHash: await sha256Hex("hashedkey1") });
-    expect(await admin(f.env)).toMatchObject({ encrypted: 0, awaitingReader: 1 });
-    expect((await f.open("/?k=hashedkey1")).text).toContain("old");
-    const meta = (await getMeta(f.bucket, "alice", "docs"))!;
-    expect(meta.keyCheck).toBe(testKeyCheck("docs", "hashedkey1"));
-    expect(meta).not.toHaveProperty("keyHash");
-    expect(f.records.get("sites/alice/docs/index.html")!.ssecKeyMd5).toBeDefined();
-    expect((await f.open("/a.css", { cookie: "__Host-as_auth_docs=hashedkey1" })).text).toBe("a{}");
-  });
-
-  it("serves a file the migration already encrypted while its record still says clear", async () => {
-    const f = await legacyFixture({ accessKey: "oldkey1234" });
-    const ssecKey = await fileKey(await dekFor(f.env, "docs", "oldkey1234"), "a.css");
-    f.records.set("sites/alice/docs/a.css", { body: "a{}", ssecKeyMd5: keyMd5(ssecKey) });
-    expect((await f.open("/a.css", { cookie: "__Host-as_auth_docs=oldkey1234" })).text).toBe("a{}");
-  });
-
-  it("leaves a share with an upload in flight for a later run", async () => {
-    const f = await legacyFixture({ accessKey: "oldkey1234", pending: { "big.bin": { bytes: 1, expiresAt: 1e15 } } });
-    expect(await admin(f.env)).toMatchObject({ encrypted: 0, busy: 1 });
-    expect((await getMeta(f.bucket, "alice", "docs"))!.accessKey).toBe("oldkey1234");
-  });
-});
-
 describe("renaming an encrypted account", () => {
+  const rename = (f: { env: Env }) => handleAdmin(new Request("http://localhost/admin/api/rename", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ from: "alice", to: "bob" }),
+  }), f.env);
+
   it("moves every share to the new name, still readable under the same links", async () => {
-    const f = await fixture("paid");
+    const f = await fixture();
     const { url } = await f.publish([{ name: "index.html", body: "<body>moved</body>" }]);
     f.records.set("_visits/alice/docs", { body: "" });
-    const res = await f.call("PATCH", "/account", { username: "bob" });
-    expect(res).toEqual({ status: 200, body: { username: "bob", ownerToken: "bob.owner" } });
+    expect(await (await rename(f)).json()).toEqual({ ok: true, from: "alice", to: "bob" });
     expect([...f.records.keys()].some(k => k.includes("alice"))).toBe(false);
-    expect(await getUser(f.bucket, "bob")).toMatchObject({ plan: "paid" });
     const key = f.keyOf(url);
     expect((await f.open(`/?k=${key}`, undefined, "bob")).text).toContain("moved");
     expect((await f.call("GET", "/shares/docs", undefined, "bob.owner")).body.url).toBe(`https://bob-docs.example.com/?k=${key}`);
   });
 
-  it("is a paid feature, and refuses a name that is taken", async () => {
+  it("takes back what it copied when it fails halfway, so it can be retried", async () => {
     const f = await fixture();
-    expect((await f.call("PATCH", "/account", { username: "bob" })).status).toBe(403);
-    const g = await fixture("paid");
-    g.json("_users/bob", { tokenHash: "x", plan: "free", createdAt: 0 });
-    expect((await g.call("PATCH", "/account", { username: "bob" })).status).toBe(409);
-    expect(await getUser(g.bucket, "alice")).not.toHaveProperty("suspended");
-  });
-
-  it("takes back what it copied when it fails halfway, so the owner can retry", async () => {
-    const f = await fixture("paid");
     await f.publish([{ name: "index.html", body: "a" }, { name: "b.css", body: "b" }]);
     const put = f.put.getMockImplementation()!;
     f.put.mockImplementation(async (key, body, opts) => {
       if (key === "sites/bob/docs/b.css") throw new Error("R2 down");
       return put(key, body, opts);
     });
-    expect((await f.call("PATCH", "/account", { username: "bob" })).status).toBe(500);
+    expect((await rename(f)).status).toBe(500);
     expect([...f.records.keys()].some(k => k.includes("/bob/") || k === "_users/bob")).toBe(false);
     expect(await getUser(f.bucket, "alice")).not.toHaveProperty("suspended");
     expect((await f.call("GET", "/shares/docs")).status).toBe(200);

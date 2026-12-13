@@ -14,7 +14,7 @@ import {
   shareUrl,
   clientIp,
 } from "./ids";
-import { EncryptionUnavailableError, claimLegacy, dekFor, cacheTag, encryptionConfigured, isEncrypted, keyFields, keyMatches, ownerAccessKey, sealedFor, PLAIN, type Sealed } from "./crypto";
+import { EncryptionUnavailableError, dekFor, cacheTag, encryptionConfigured, keyFields, keyMatches, ownerAccessKey, sealedFor, type Sealed } from "./crypto";
 import { verifyOwner } from "./auth";
 import { warmShare } from "./serve";
 import { parseTar, TarLimitError, type TarEntry } from "./tar";
@@ -84,9 +84,9 @@ function streamEntry(
   key: string,
   entry: TarEntry,
   contentType: string,
-  ssecKey: string | null,
+  ssecKey: string,
 ): { read: Promise<void>; stored: Promise<unknown> } {
-  const opts = { httpMetadata: { contentType }, ssecKey: ssecKey ?? undefined };
+  const opts = { httpMetadata: { contentType }, ssecKey };
   if (entry.size === 0) return { read: Promise.resolve(), stored: bucket.put(key, new Uint8Array(0), opts) };
   // R2 needs the length up front; FixedLengthStream carries it and rejects a mismatch.
   const { readable, writable } = new FixedLengthStream(entry.size);
@@ -258,7 +258,8 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
   let username: string;
   let plan: "free" | "paid" = "free";
   let isNewUser = false;
-  let secret: string;
+  let secret = "";
+  let tokenHash: string;
   // Nothing is written that this instance could not encrypt.
   if (!encryptionConfigured(env)) return json({ error: new EncryptionUnavailableError().message }, 503);
 
@@ -267,7 +268,7 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
     if (!owner.ok) return json({ error: owner.error }, owner.status);
     username = owner.ctx.username;
     plan = owner.ctx.user.plan;
-    secret = owner.ctx.secret;
+    tokenHash = owner.ctx.user.tokenHash;
   } else {
     // Anonymous → always a brand-new account (owned shares require the token).
     // Each one comes with a full free quota, so the per-IP limit above bounds
@@ -281,6 +282,7 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
       username = generateUsername();
     } while (await env.SITES.head(userKey(username)));
     secret = generateOwnerToken();
+    tokenHash = await sha256Hex(secret);
     isNewUser = true;
   }
 
@@ -301,19 +303,11 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
   const existing = new Map(committedFiles(listed, username, siteId, existingMeta).map(o => [o.key, o.size]));
 
   // The files go to R2 already encrypted, so the key is settled before the
-  // first byte: an existing share's, which its owner's token opens, or a new
-  // one. A share from before encryption is still written in clear; the
-  // migration takes it from there.
+  // first byte: an existing share's, which its owner gets back, or a new one.
   const mintedKey = existingMeta ? null : generateAccessKey();
-  let sealed: Sealed;
-  try {
-    sealed = mintedKey
-      ? { dek: await dekFor(env, siteId, mintedKey), tag: await cacheTag(env, siteId, mintedKey) }
-      : isEncrypted(existingMeta!) ? await sealedFor(env, siteId, existingMeta!, await ownerAccessKey(env, siteId, existingMeta!, secret)) : PLAIN;
-  } catch {
-    return json({ error: "this share's key can't be opened with that owner token" }, 403);
-  }
-  const ssecFor = (key: string) => sealed.plain ? Promise.resolve(null) : fileSsec(sealed, key);
+  const sealed: Sealed = mintedKey
+    ? { dek: await dekFor(env, siteId, mintedKey), tag: await cacheTag(env, siteId, mintedKey) }
+    : await sealedFor(env, siteId, existingMeta!, await ownerAccessKey(env, siteId, existingMeta!, tokenHash));
 
   const gate = new PutGate(PUT_CONCURRENCY);
   const writtenKeys = new Set<string>();
@@ -343,7 +337,7 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
   let userStored: Promise<void> | null = null;
   const storeUser = (): Promise<void> => {
     userStored ??= (async () => putUser(env.SITES, username, {
-      tokenHash: await sha256Hex(secret),
+      tokenHash,
       plan: "free",
       createdAt: Date.now(),
     }))();
@@ -421,7 +415,7 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
           perr = admit(key, declared);
           if (!perr) {
             const { readable, writable } = new FixedLengthStream(declared);
-            const stored = env.SITES.put(key, readable, { httpMetadata: { contentType: contentTypeFor(name) }, ssecKey: await ssecFor(key) ?? undefined });
+            const stored = env.SITES.put(key, readable, { httpMetadata: { contentType: contentTypeFor(name) }, ssecKey: await fileSsec(sealed, key) });
             const abort = new AbortController();
             void stored.catch(error => {
               abort.abort(error);
@@ -434,7 +428,7 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
           const bytes = await readBounded(body, MAX_BUFFERED_BYTES);
           if (bytes.byteLength === 0) perr = fail(400, "empty file");
           else perr = admit(key, bytes.byteLength);
-          if (!perr) await env.SITES.put(key, bytes, { httpMetadata: { contentType: contentTypeFor(name) }, ssecKey: await ssecFor(key) ?? undefined });
+          if (!perr) await env.SITES.put(key, bytes, { httpMetadata: { contentType: contentTypeFor(name) }, ssecKey: await fileSsec(sealed, key) });
         }
       }
     } else {
@@ -463,7 +457,7 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
         const key = siteFileKey(username, siteId, path);
         perr = admit(key, entry.size);
         if (perr) break;
-        const { read, stored } = streamEntry(env.SITES, key, entry, contentTypeFor(path), await ssecFor(key));
+        const { read, stored } = streamEntry(env.SITES, key, entry, contentTypeFor(path), await fileSsec(sealed, key));
         await gate.add(() => stored);
         await read;
       }
@@ -515,7 +509,7 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
       // Another request created the share while this one streamed, under its
       // own key: the files written here are encrypted under one it doesn't have.
       if (current && mintedKey && !(await keyMatches(env, siteId, current, mintedKey))) throw new ShareRaceError();
-      const base = current ? await claimLegacy(env, siteId, current, secret) : await keyFields(env, siteId, secret, mintedKey!, mintedKey!, false);
+      const base = current ?? await keyFields(env, siteId, tokenHash, mintedKey!, mintedKey!, false);
       return {
         ...base,
         generation: (current?.generation ?? 0) + 1,
@@ -531,7 +525,7 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
     return json({ error: "another request created this share while this one was publishing; publish again" }, 409);
   }
 
-  const key = mintedKey ?? await ownerAccessKey(env, siteId, meta, secret);
+  const key = mintedKey ?? await ownerAccessKey(env, siteId, meta, tokenHash);
   if (ctx) {
     const prefix = sitePrefix(username, siteId);
     const paths = [...warmKeys].slice(0, WARM.files).map(key => key.slice(prefix.length));

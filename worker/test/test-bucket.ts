@@ -4,13 +4,18 @@
 import { vi } from "vitest";
 import type { Env } from "../src/env";
 import { createHmac } from "node:crypto";
-import { keyMd5 } from "../src/crypto";
+import { dekFor, fileKey, keyFields, keyMd5 } from "../src/crypto";
+import { sha256Hex } from "../src/ids";
 
 export const TEST_PEPPER = "11".repeat(32);
 
 // crypto.ts keyCheck, synchronously, under TEST_PEPPER.
 export const testKeyCheck = (siteId: string, key: string) =>
   createHmac("sha256", Uint8Array.from(TEST_PEPPER.match(/../g)!, h => parseInt(h, 16))).update(`agenthost/v1/check\0${siteId}\0${key}`).digest("base64url");
+
+// crypto.ts cacheTag, synchronously, under TEST_PEPPER.
+export const testCacheTag = (siteId: string, key: string) =>
+  createHmac("sha256", Uint8Array.from(TEST_PEPPER.match(/../g)!, h => parseInt(h, 16))).update(`agenthost/v1/cache\0${siteId}\0${key}`).digest("base64url").slice(0, 22);
 
 // SSE-C as R2 does it: an object written with a key reports that key's MD5 and
 // is read only with it; a key offered for an object stored in clear is refused too.
@@ -72,5 +77,17 @@ export function testBucket(pageSize = 1000) {
   const bucket = { get, head, put, list, delete: del } as unknown as R2Bucket;
   const json = (key: string, value: unknown) => records.set(key, { body: "", customMetadata: { json: JSON.stringify(value) } });
   const env = { SITES: bucket, DEV_MODE: "1", APEX_HOST: "example.com", ENCRYPTION_PEPPER: TEST_PEPPER, PUBLISH_LIMITER: { limit: async () => ({ success: true }) }, SIGNUP_LIMITER: { limit: async () => ({ success: true }) }, SIGNUP_IP_LIMITER: { limit: async () => ({ success: true }) }, OWNER_LIMITER: { limit: async () => ({ success: true }) } } as unknown as Env;
-  return { bucket, records, get, head, put, list, del, json, env };
+  // A share record (`_sites/{u}/{s}`) whose key is `key`, sealed for the owner
+  // token `{u}.owner` unless told another token hash, and a file of it
+  // (`sites/{u}/{s}/{path}`) stored under that key.
+  const share = async (record: string, value: Record<string, unknown>, key = "key", tokenHash?: string) => {
+    const siteId = record.split("/")[2]!;
+    json(record, { ...value, ...await keyFields(env, siteId, tokenHash ?? await sha256Hex("owner"), key, key, value.public === true) });
+  };
+  const file = async (path: string, body: string, key = "key", httpMetadata?: R2HTTPMetadata) => {
+    const [, , siteId, ...rest] = path.split("/");
+    const ssecKey = await fileKey(await dekFor(env, siteId!, key), rest.join("/"));
+    records.set(path, { body, httpMetadata, ssecKeyMd5: keyMd5(ssecKey) });
+  };
+  return { bucket, records, get, head, put, list, del, json, share, file, env };
 }

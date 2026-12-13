@@ -94,20 +94,6 @@ Keep a copy somewhere other than Cloudflare before the first publish. It can't b
 recovered or changed: lose it, or set another value, and no share opens again, for
 you or for anyone holding its link.
 
-### Upgrading an instance that has shares from before encryption
-
-1. Set `ENCRYPTION_PEPPER` (above) **before** deploying; until then the new Worker
-   refuses every publish.
-2. Deploy.
-3. In the admin, with no account selected, click **Encrypt them**. Each call copies a
-   batch of files in place under SSE-C (R2's CopyObject when the S3 credentials above
-   are set, through the Worker otherwise) and carries on until every share is done.
-   Links keep working: each share is encrypted under the key its links already carry.
-
-Shares created before keys were stored keep only the key's hash, so nobody but their
-readers has the key. Each of those is encrypted the first time a reader opens it with
-its link; the admin reports how many are still waiting.
-
 ## 4. Admin auth (Cloudflare Access)
 
 The admin console lives on `admin.example.com` and is protected by Cloudflare
@@ -214,7 +200,9 @@ sweep to clear only a dozen shares a night.
 Small JSON control records (`_users/`, `_sites/`) live in
 R2 `customMetadata.json`; inspection tools must read custom metadata, not the body, which
 holds only a random version stamp (it gives each write its own etag for conditional puts). The Worker no longer reads the older layouts, so a bucket from before
-2026-10-18 needs its legacy records migrated before this Worker serves it.
+2026-10-18 needs its legacy records migrated before this Worker serves it. Nor does it
+read a share stored before encryption at rest (a record with no `keyCheck`): a bucket
+that has them needs them encrypted in one pass when this Worker is deployed.
 
 The shares API replaced `/publish` and the separate asset uploads. Objects under
 `assets/` and `_assets/` are no longer read and can be deleted. An owner token issued

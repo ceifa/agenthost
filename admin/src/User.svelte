@@ -9,6 +9,9 @@
   let siteCursor = $state(null);
   let loading = $state(true);
   let paging = $state(false);
+  let renaming = $state(false);
+  let newName = $state("");
+  let busy = $state(false);
 
   const stored = $derived(sites.reduce((n, x) => n + x.bytes, 0));
   const query = () => "?username=" + encodeURIComponent(user.username);
@@ -49,6 +52,21 @@
     }
   }
 
+  async function rename(e) {
+    e.preventDefault();
+    const to = newName.trim();
+    if (to === user.username) return (renaming = false);
+    busy = true;
+    try {
+      await post("/rename", { from: user.username, to });
+      flash(`Renamed ${user.username} to ${to}`);
+      onchange({ username: to });
+    } catch (e) {
+      flash(e.message, true);
+      busy = false;
+    }
+  }
+
   async function suspend(suspended) {
     try {
       // One call takes down a bounded number of shares; carry on while any are left.
@@ -81,18 +99,32 @@
     }
   }
 
+  const escape = (close) => (e) => e.key === "Escape" && close();
+
   load();
 </script>
 
 <article>
   <header class="head">
     <div class="who">
-      <h1>{user.username}</h1>
-      {#if user.suspended}<span class="tag red">suspended</span>{/if}
-      {#if user.suspended}
-        <button onclick={() => suspend(false)}>Lift suspension</button>
+      {#if renaming}
+        <form class="inline" onsubmit={rename}>
+          <!-- svelte-ignore a11y_autofocus -->
+          <input bind:value={newName} aria-label="New username" pattern={"[a-z0-9]{2,30}"} required autofocus
+            onkeydown={escape(() => (renaming = false))} />
+          <button class="primary" disabled={busy}>{busy ? "Renaming…" : "Rename"}</button>
+          <button type="button" disabled={busy} onclick={() => (renaming = false)}>Cancel</button>
+          <p class="hint">2–30 lowercase letters and digits. Every share moves to a new address, links to the old addresses stop working, and the owner token's prefix becomes the new name.</p>
+        </form>
       {:else}
-        <Confirm label="Suspend" confirm="Refuse its token and take down every share" onconfirm={() => suspend(true)} />
+        <h1>{user.username}</h1>
+        {#if user.suspended}<span class="tag red">suspended</span>{/if}
+        <button onclick={() => { newName = user.username; renaming = true; }}>Rename</button>
+        {#if user.suspended}
+          <button onclick={() => suspend(false)}>Lift suspension</button>
+        {:else}
+          <Confirm label="Suspend" confirm="Refuse its token and take down every share" onconfirm={() => suspend(true)} />
+        {/if}
       {/if}
     </div>
     <div class="plan" role="group" aria-label="Plan">
@@ -183,6 +215,9 @@
   .tag { font: 500 11px var(--sans); color: var(--dim); border: 1px solid var(--line); padding: 1px 6px; margin-left: 8px; vertical-align: 1px; }
   .tag.red { color: var(--red); border-color: color-mix(in srgb, var(--red) 40%, transparent); }
 
+  .inline { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .inline input { width: 260px; }
+  .hint { flex-basis: 100%; margin: 0; color: var(--dim); font-size: 12.5px; }
   .more { margin-top: 12px; }
 
   @media (max-width: 760px) {

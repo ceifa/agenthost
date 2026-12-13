@@ -5,7 +5,7 @@ import { runRetentionSweep } from "../src/sweep";
 import { testBucket } from "./test-bucket";
 
 const user = { tokenHash: "hash", plan: "free" as const, createdAt: 0 };
-const meta = { generation: 1, public: false, accessKey: "key", bytes: 10, fileCount: 1, createdAt: 0, lastDeployAt: 0 };
+const meta = { generation: 1, public: false, keyCheck: "check", ownerKey: "sealed", bytes: 10, fileCount: 1, createdAt: 0, lastDeployAt: 0 };
 
 describe("compact metadata", () => {
   it("accounts for 100 shares and their pending uploads in one LIST with no metadata GETs", async () => {
@@ -86,8 +86,8 @@ describe("share record updates", () => {
     expect(applied).toEqual([1, 5]);
     expect(result).toMatchObject({ generation: 6, tombstone: true });
     // A record created since is not overwritten either.
-    await updateMeta(f.bucket, "u", "new", () => ({ ...meta, accessKey: "first" }));
-    expect(await updateMeta(f.bucket, "u", "new", current => ({ ...meta, ...current, generation: 2 }), NO_RECORD)).toMatchObject({ accessKey: "first", generation: 2 });
+    await updateMeta(f.bucket, "u", "new", () => ({ ...meta, keyCheck: "first" }));
+    expect(await updateMeta(f.bucket, "u", "new", current => ({ ...meta, ...current, generation: 2 }), NO_RECORD)).toMatchObject({ keyCheck: "first", generation: 2 });
   });
 
   it("decides to leave a record alone only on a fresh read", async () => {
@@ -103,11 +103,11 @@ describe("share record updates", () => {
     await updateMeta(f.bucket, "u", "docs", async current => {
       if (!raced) {
         raced = true;
-        await updateMeta(f.bucket, "u", "docs", () => ({ ...meta, accessKey: "first" }));
+        await updateMeta(f.bucket, "u", "docs", () => ({ ...meta, keyCheck: "first" }));
       }
       return { ...meta, ...current, generation: (current?.generation ?? 0) + 1 };
     });
-    expect(await getMeta(f.bucket, "u", "docs")).toMatchObject({ accessKey: "first", generation: 2 });
+    expect(await getMeta(f.bucket, "u", "docs")).toMatchObject({ keyCheck: "first", generation: 2 });
   });
 
   it("updates a record written before bodies were stamped", async () => {

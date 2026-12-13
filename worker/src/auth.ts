@@ -13,8 +13,6 @@ export type AppContext = Context<{ Bindings: Env }>;
 export interface OwnerCtx {
   username: string;
   user: UserRecord;
-  // The token's secret: it opens the access keys sealed for this owner.
-  secret: string;
 }
 
 export type OwnerResult =
@@ -35,14 +33,13 @@ export async function verifyOwner(req: Request, env: Env): Promise<OwnerResult> 
   // missing) so neither the message nor the timing reveals whether the username
   // exists.
   const expected = user?.tokenHash ?? "0".repeat(64); // sha256 hex is 64 chars
-  const secret = token.slice(dot + 1);
-  const match = timingSafeEqual(await sha256Hex(secret), expected);
+  const match = timingSafeEqual(await sha256Hex(token.slice(dot + 1)), expected);
   if (!user || !match) {
     return { ok: false, status: 403, error: "invalid owner token" };
   }
   // Said only to the token's holder, so it tells nobody else the account exists.
   if (user.suspended) return { ok: false, status: 403, error: "account suspended" };
-  return { ok: true, ctx: { username, user, secret } };
+  return { ok: true, ctx: { username, user } };
 }
 
 export async function requireOwner(c: AppContext): Promise<OwnerCtx | Response> {

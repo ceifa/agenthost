@@ -6,7 +6,7 @@ import { LIMITS, MAX_FILE_BYTES, MAX_FILES, MAX_RECORD_BYTES, UPLOAD_EXPIRY_MS, 
 import { ownedShare, readJson, requireOwner, type AppContext } from "./auth";
 import { committedFiles, fileSsec, listAll, shareUsage, siteFileKey, sitePrefix, updateMeta, userUsage, RESERVED_FILE, type SiteMeta } from "./storage";
 import { clientIp, generateAccessKey, sanitizeSiteId, shareUrl, siteHost } from "./ids";
-import { claimLegacy, encryptionConfigured, EncryptionUnavailableError, isEncrypted, keyFields, keyMd5, ownerAccessKey, sealedFor, sseHeaders } from "./crypto";
+import { encryptionConfigured, EncryptionUnavailableError, keyFields, keyMd5, ownerAccessKey, sealedFor, sseHeaders } from "./crypto";
 import { routeFilePath, safePath } from "./publish";
 import { signDirectUpload, type SignedUpload } from "./r2-signed";
 
@@ -52,15 +52,15 @@ export async function createUpload(c: AppContext): Promise<Response> {
   const now = Date.now();
   let upload: SignedUpload | undefined;
   let refusal: Response | undefined;
-  let key: string | null = null;
+  let key = "";
   const meta = await updateMeta(c.env.SITES, owner.username, id, async existing => {
-    // A new share is created encrypted, under a key minted here.
+    // A new share is created here, under a key minted here.
     const minted = existing ? null : generateAccessKey();
-    const meta: SiteMeta = existing ? await claimLegacy(c.env, id, existing, owner.secret) : {
+    const meta: SiteMeta = existing ?? {
       generation: 0, createdAt: now, lastDeployAt: now, bytes: 0, fileCount: 0, public: false,
-      ...await keyFields(c.env, id, owner.secret, minted!, minted!, false),
+      ...await keyFields(c.env, id, owner.user.tokenHash, minted!, minted!, false),
     };
-    key = minted ?? await ownerAccessKey(c.env, id, meta, owner.secret);
+    key = minted ?? await ownerAccessKey(c.env, id, meta, owner.user.tokenHash);
     // The upload replaces whatever is at `path`: a committed file or an earlier
     // reservation for the same path.
     const pending = { ...meta.pending };
@@ -83,10 +83,9 @@ export async function createUpload(c: AppContext): Promise<Response> {
       return null;
     }
     try {
-      // A share from before encryption takes the file in clear, like the rest of it.
-      const ssecKey = isEncrypted(meta) ? await fileSsec(await sealedFor(c.env, id, meta, key), fileKey) : null;
+      const ssecKey = await fileSsec(await sealedFor(c.env, id, meta, key), fileKey);
       upload = await signDirectUpload(c.env, fileKey, {
-        bytes, contentType: contentType?.toLowerCase(), expiresIn: UPLOAD_URL_TTL_SECONDS, sse: ssecKey ? sseHeaders(ssecKey) : undefined,
+        bytes, contentType: contentType?.toLowerCase(), expiresIn: UPLOAD_URL_TTL_SECONDS, sse: sseHeaders(ssecKey),
       });
     } catch (error) {
       refusal = c.json({ error: error instanceof Error ? error.message : "direct R2 uploads are not configured" }, 503);
@@ -130,9 +129,9 @@ export async function completeUpload(c: AppContext): Promise<Response> {
   }
   // The signature already holds R2 to the key it was signed with; this catches
   // an object that reached the path any other way.
-  const shareKey = await ownerAccessKey(c.env, id, meta, owner.secret);
-  const ssecKey = isEncrypted(meta) ? await fileSsec(await sealedFor(c.env, id, meta, shareKey), key) : null;
-  if (ssecKey && object.ssecKeyMd5 !== undefined && object.ssecKeyMd5 !== keyMd5(ssecKey)) {
+  const shareKey = await ownerAccessKey(c.env, id, meta, owner.user.tokenHash);
+  const ssecKey = await fileSsec(await sealedFor(c.env, id, meta, shareKey), key);
+  if (object.ssecKeyMd5 !== keyMd5(ssecKey)) {
     await c.env.SITES.delete(key);
     await updateMeta(c.env.SITES, owner.username, id, current => current && { ...current, pending: without(current) });
     return c.json({ error: "the file was not uploaded with the headers it was signed with; object deleted" }, 400);
@@ -154,6 +153,6 @@ export async function completeUpload(c: AppContext): Promise<Response> {
     return next;
   });
   if (!next) return c.json({ error: "share not found" }, 404);
-  const url = shareUrl(siteHost(owner.username, id, c.env.APEX_HOST), next.public ? null : await ownerAccessKey(c.env, id, next, owner.secret));
+  const url = shareUrl(siteHost(owner.username, id, c.env.APEX_HOST), next.public ? null : await ownerAccessKey(c.env, id, next, owner.user.tokenHash));
   return c.json({ url, id, path, bytes: next.bytes, fileCount: next.fileCount });
 }

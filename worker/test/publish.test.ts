@@ -179,8 +179,7 @@ describe("archive publishing", () => {
     // The record keeps no key, only what recognises it and a seal the token opens.
     const meta = (await getMeta(f.bucket, username, "docs"))!;
     expect(meta).toMatchObject({ generation: 1, bytes: 12, fileCount: 2, public: false, keyCheck: testKeyCheck("docs", key) });
-    expect(meta).not.toHaveProperty("accessKey");
-    expect(meta.ownerKey).not.toContain(key);
+    expect(JSON.stringify(meta)).not.toContain(key);
     // Every file went to R2 encrypted under a key of its own.
     const dek = await dekFor(f.env, "docs", key);
     expect(f.records.get(`sites/${username}/docs/css/app.css`)).toMatchObject({
@@ -214,7 +213,7 @@ describe("archive publishing", () => {
 
   it("leaves an upload in flight alone when replacing the tree", async () => {
     const f = await archiveFixture();
-    f.json("_sites/alice/docs", { generation: 1, bytes: 1, fileCount: 1, accessKey: "key", public: false, createdAt: 0, lastDeployAt: 0, pending: { "big.mp4": { bytes: 4, expiresAt: 1e15 } } });
+    await f.share("_sites/alice/docs", { generation: 1, bytes: 1, fileCount: 1, public: false, createdAt: 0, lastDeployAt: 0, pending: { "big.mp4": { bytes: 4, expiresAt: 1e15 } } });
     f.records.set("sites/alice/docs/big.mp4", { body: "data" });
     f.records.set("sites/alice/docs/old.html", { body: "x" });
     expect((await f.post(tar([{ name: "index.html", body: "hi" }]))).status).toBe(200);
@@ -296,7 +295,7 @@ describe("archive publishing", () => {
 describe("changes committed while a publish is in flight", () => {
   async function slowPublish() {
     const f = await fixture();
-    f.json("_sites/alice/docs", { generation: 1, public: true, accessKey: "leakedkey", bytes: 2, fileCount: 1, createdAt: 7, lastDeployAt: 7 });
+    await f.share("_sites/alice/docs", { generation: 1, public: true, bytes: 2, fileCount: 1, createdAt: 7, lastDeployAt: 7 }, "leakedkey");
     let release!: () => void;
     const held = new Promise<void>(resolve => (release = resolve));
     const enc = new TextEncoder();
@@ -318,7 +317,8 @@ describe("changes committed while a publish is in flight", () => {
     f.release();
     const published = await (await f.publishing).json<{ url: string }>();
     const meta = (await getMeta(f.bucket, "alice", "docs"))!;
-    expect(meta.accessKey).not.toBe("leakedkey");
+    expect(meta.keyCheck).not.toBe(testKeyCheck("docs", "leakedkey"));
+    expect(meta.openKey).toBeUndefined();
     expect(meta.public).toBe(false);
     expect(published.url).toBe(rotated.url);
     expect(meta).toMatchObject({ generation: 2, createdAt: 7, fileCount: 1, bytes: 6 });
@@ -384,8 +384,8 @@ describe("a publish that fails after writing files", () => {
   // no record counting them, so the quota could be passed one failure at a time.
   it("keeps a share that already exists as it was, counting what it overwrote", async () => {
     const f = await fixture();
-    f.json("_sites/alice/docs", { generation: 1, public: false, accessKey: "key", bytes: 2, fileCount: 1, createdAt: 0, lastDeployAt: 0 });
-    f.records.set("sites/alice/docs/index.html", { body: "hi" });
+    await f.share("_sites/alice/docs", { generation: 1, public: false, bytes: 2, fileCount: 1, createdAt: 0, lastDeployAt: 0 });
+    await f.file("sites/alice/docs/index.html", "hi");
     expect((await f.request(broken())).status).toBe(400);
     expect(files(f)).toEqual(["sites/alice/docs/index.html"]);
     expect(await getMeta(f.bucket, "alice", "docs")).toMatchObject({ generation: 1, bytes: 5, fileCount: 1 });
@@ -414,18 +414,19 @@ describe("publish commit", () => {
   // streamed, so a file another request committed meanwhile went uncounted.
   it("counts a file committed by another request while the body streamed", async () => {
     const f = await fixture();
-    f.json("_sites/alice/docs", { generation: 1, public: false, accessKey: "key", bytes: 0, fileCount: 0, createdAt: 0, lastDeployAt: 0 });
+    await f.share("_sites/alice/docs", { generation: 1, public: false, bytes: 0, fileCount: 0, createdAt: 0, lastDeployAt: 0 });
+    const record = JSON.parse(f.records.get("_sites/alice/docs")!.customMetadata!.json!);
     const put = f.put.getMockImplementation()!;
     f.put.mockImplementation(async (key, body, opts) => {
       if (key === "sites/alice/docs/index.html" && !f.records.has("sites/alice/docs/late.md")) {
         f.records.set("sites/alice/docs/late.md", { body: "12345" });
         // Stamped as every record write is, so it is a new version of the record.
-        f.records.set("_sites/alice/docs", { body: "stamp", customMetadata: { json: JSON.stringify({ generation: 2, public: false, accessKey: "key", bytes: 5, fileCount: 1, createdAt: 0, lastDeployAt: 0 }) } });
+        f.records.set("_sites/alice/docs", { body: "stamp", customMetadata: { json: JSON.stringify({ ...record, generation: 2, bytes: 5, fileCount: 1 }) } });
       }
       return put(key, body, opts);
     });
     expect((await f.request(tar([{ name: "index.html", body: "<p>hi" }]))).status).toBe(200);
-    expect(await getMeta(f.bucket, "alice", "docs")).toMatchObject({ generation: 3, bytes: 10, fileCount: 2, accessKey: "key" });
+    expect(await getMeta(f.bucket, "alice", "docs")).toMatchObject({ generation: 3, bytes: 10, fileCount: 2, keyCheck: testKeyCheck("docs", "key") });
   });
 
   // Each request minted its own key for the new share, and the files of the one

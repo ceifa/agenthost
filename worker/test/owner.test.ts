@@ -9,9 +9,9 @@ import { tar } from "./test-tar";
 async function fixture(meta: Record<string, unknown> = {}) {
   const f = testBucket();
   f.json("_users/alice", { tokenHash: await sha256Hex("owner"), plan: "free", createdAt: 0 });
-  f.json("_sites/alice/docs", { generation: 1, public: false, accessKey: "key", bytes: 5, fileCount: 2, createdAt: 0, lastDeployAt: 0, ...meta });
-  f.records.set("sites/alice/docs/index.html", { body: "hi" });
-  f.records.set("sites/alice/docs/a b.css", { body: "a{}" });
+  await f.share("_sites/alice/docs", { generation: 1, public: false, bytes: 5, fileCount: 2, createdAt: 0, lastDeployAt: 0, ...meta });
+  await f.file("sites/alice/docs/index.html", "hi");
+  await f.file("sites/alice/docs/a b.css", "a{}");
   const call = (method: string, path: string, body?: unknown, token = "alice.owner") => apexApp.fetch(new Request(`https://example.com${path}`, {
     method,
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -80,16 +80,8 @@ describe("/shares", () => {
     expect(rotated.public).toBe(false);
     expect(key).toBeTruthy();
     expect(key).not.toBe("key");
-    expect((await getMeta(f.bucket, "alice", "docs"))!.accessKey).toBe(key);
-  });
-
-  it("swaps a key stored only as a hash for one it can hand back", async () => {
-    const f = await fixture({ accessKey: undefined, keyHash: await sha256Hex("old") });
-    expect(await (await f.call("GET", "/shares/docs")).json()).toMatchObject({ url: "https://alice-docs.example.com/" });
-    await f.call("POST", "/shares/docs/key");
-    const meta = (await getMeta(f.bucket, "alice", "docs"))!;
-    expect(meta.keyHash).toBeUndefined();
-    expect(meta.accessKey).toBeTruthy();
+    expect(await (await f.call("GET", "/shares/docs")).json()).toMatchObject({ url: `https://alice-docs.example.com/?k=${key}` });
+    expect((await getMeta(f.bucket, "alice", "docs"))!.openKey).toBeUndefined();
   });
 
   // Regression: each delete subtracted the size it had seen, so two at once
@@ -124,8 +116,8 @@ describe("/shares", () => {
 
   it("finds the file path after the share id, even in a share named files", async () => {
     const f = await fixture();
-    f.json("_sites/alice/files", { generation: 1, public: false, accessKey: "key", bytes: 3, fileCount: 1, createdAt: 0, lastDeployAt: 0 });
-    f.records.set("sites/alice/files/a.css", { body: "a{}" });
+    await f.share("_sites/alice/files", { generation: 1, public: false, bytes: 3, fileCount: 1, createdAt: 0, lastDeployAt: 0 });
+    await f.file("sites/alice/files/a.css", "a{}");
     expect((await f.call("DELETE", "/shares/files/files/a.css")).status).toBe(200);
     expect(f.records.has("sites/alice/files/a.css")).toBe(false);
   });

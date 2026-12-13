@@ -18,9 +18,9 @@ import {
   owners,
   type SiteMeta,
 } from "./storage";
-import { MIGRATE_MAX_OPS, SUSPEND_MAX_OPS } from "./config";
-import { encryptionConfigured, EncryptionUnavailableError } from "./crypto";
-import { encryptLegacyShares } from "./migrate";
+import { isValidUsername } from "./ids";
+import { SUSPEND_MAX_OPS } from "./config";
+import { renameAccount } from "./rename";
 
 const api = new Hono<{ Bindings: Env }>();
 
@@ -97,16 +97,15 @@ api.post("/plan", async (c) => {
   return c.json({ ok: true, username, plan });
 });
 
-// Encrypts the shares written before encryption at rest, a bounded number of R2
-// operations per call (MIGRATE_MAX_OPS). The console calls again with `after`
-// until it comes back null. Renaming moved to the owner (PATCH /account): an
-// encrypted file can't be copied without its key, and only the owner has it.
-api.post("/encrypt", async (c) => {
-  const body = await c.req.json<Record<string, unknown> | null>().catch(() => null);
-  const after = body?.after ?? null;
-  if (after !== null && typeof after !== "string") return c.json({ error: "after must be a string" }, 400);
-  if (!encryptionConfigured(c.env)) return c.json({ error: new EncryptionUnavailableError().message }, 503);
-  return c.json(await encryptLegacyShares(c.env, after, { left: MIGRATE_MAX_OPS }));
+api.post("/rename", async (c) => {
+  const body = await readFields(c, "from", "to");
+  if (!body) return c.json({ error: "from and to required" }, 400);
+  const { from, to } = body;
+  if (!isValidUsername(to)) return c.json({ error: "invalid target username" }, 400);
+  const outcome = await renameAccount(c.env, from, to);
+  if (outcome === "unknown") return c.json({ error: "unknown username" }, 404);
+  if (outcome === "taken") return c.json({ error: "username taken" }, 409);
+  return c.json({ ok: true, from, to });
 });
 
 // A takedown also drops the share's pending uploads and whatever landed at

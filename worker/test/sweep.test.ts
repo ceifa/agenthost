@@ -5,7 +5,7 @@ import { testBucket } from "./test-bucket";
 
 const DAY = 86400000;
 const user = { tokenHash: "hash", plan: "free" as const, createdAt: 0 };
-const meta = { generation: 1, public: false, accessKey: "key", bytes: 10, fileCount: 1, createdAt: 0, lastDeployAt: 0 };
+const meta = { generation: 1, public: false, keyCheck: "check", ownerKey: "sealed", bytes: 10, fileCount: 1, createdAt: 0, lastDeployAt: 0 };
 const keys = (f: ReturnType<typeof testBucket>, prefix: string) => [...f.records.keys()].filter(k => k.startsWith(prefix)).sort();
 
 function share(f: ReturnType<typeof testBucket>, username: string, id: string, lastDeployAt = 0) {

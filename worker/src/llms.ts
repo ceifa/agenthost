@@ -63,7 +63,7 @@ Steps 1 and 3 take the Authorization header. The file joins the share at /demo.m
 
 ## Notes
 - Shares are PRIVATE by default. Visitors of the url stay logged in via a cookie.
-- Files are stored encrypted under a key only the url and your ownerToken lead back to.
+- Files are stored encrypted; the key travels in the url.
 - Free accounts store ${size(free.perUser)} across all shares. Any share: up to ${MAX_FILES} files, ${size(MAX_FILE_BYTES)} per file.
 - Free shares are deleted after ${free.retentionDays} days without a visit. Hosted pages are noindex.
 - Visibility, key rotation, deletes: https://${apexHost}/skill/references/http-api.md

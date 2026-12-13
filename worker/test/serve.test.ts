@@ -12,20 +12,21 @@ describe("edge cache key", () => {
   // publishing, so a Worker deploy that changes the renderer never reached a site
   // that doesn't republish — it kept serving HTML built by the old renderer.
   it("pins a rendered page to the renderer that produced it", () => {
-    expect(cacheKeyPath("u", "docs", 3, md, false)).toContain(`/g3/r${RENDER_VERSION}/guide/intro.md`);
+    expect(cacheKeyPath("u", "docs", 3, md, false, "t")).toContain(`/g3/r${RENDER_VERSION}/guide/intro.md`);
   });
 
   it("leaves published bytes keyed by the generation alone", () => {
-    expect(cacheKeyPath("u", "docs", 3, asset, false)).toBe("https://as-cache.internal/u/docs/g3/css/app.css");
+    expect(cacheKeyPath("u", "docs", 3, asset, false, "t")).toBe("https://as-cache.internal/u/docs/t/g3/css/app.css");
     // ?raw is the markdown file itself, not our render — same rule applies.
-    expect(cacheKeyPath("u", "docs", 3, md, true)).toBe("https://as-cache.internal/u/docs/g3/guide/intro.md?raw");
+    expect(cacheKeyPath("u", "docs", 3, md, true, "t")).toBe("https://as-cache.internal/u/docs/t/g3/guide/intro.md?raw");
   });
 
-  it("keeps generations and sites apart", () => {
-    const a = cacheKeyPath("u", "docs", 3, md, false);
-    expect(a).not.toBe(cacheKeyPath("u", "docs", 4, md, false));
-    expect(a).not.toBe(cacheKeyPath("u", "other", 3, md, false));
-    expect(a).not.toBe(cacheKeyPath("other", "docs", 3, md, false));
+  it("keeps generations, sites and keys apart", () => {
+    const a = cacheKeyPath("u", "docs", 3, md, false, "t");
+    expect(a).not.toBe(cacheKeyPath("u", "docs", 4, md, false, "t"));
+    expect(a).not.toBe(cacheKeyPath("u", "other", 3, md, false, "t"));
+    expect(a).not.toBe(cacheKeyPath("other", "docs", 3, md, false, "t"));
+    expect(a).not.toBe(cacheKeyPath("u", "docs", 3, md, false, "other"));
   });
 });
 

@@ -34,12 +34,12 @@ function objectUrl(env: Env, key: string): URL {
   return url;
 }
 
-// `sse`: the SSE-C headers of an encrypted share. They are signed, so R2
-// refuses the upload unless it carries exactly that key.
+// `sse`: the file's SSE-C headers. They are signed, so R2 refuses the upload
+// unless it carries exactly that key.
 export async function signDirectUpload(
   env: Env,
   key: string,
-  opts: { bytes: number; contentType?: string; expiresIn: number; sse?: Record<string, string> },
+  opts: { bytes: number; contentType?: string; expiresIn: number; sse: Record<string, string> },
 ): Promise<SignedUpload> {
   const headers: Record<string, string> = { "content-length": String(opts.bytes), ...opts.sse };
   if (opts.contentType) headers["content-type"] = opts.contentType;
