@@ -103,7 +103,6 @@ export interface KeyLogin {
 export async function checkAccessKey(
   req: Request,
   env: Env,
-  // matches: whether a key offered is the share's.
   // throttle: false when a fresh record will be asked before this refusal is final.
   // cookieNames: the one a login sets first, then older names still accepted.
   gate: { matches: (key: string) => Promise<boolean>; label: string; cookieNames: string[]; limiterKey: string; throttle?: boolean },

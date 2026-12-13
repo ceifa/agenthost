@@ -753,7 +753,7 @@ Worker secret, over a labelled message:
   tag on the spot and starts reading before the record answers. Only a rotated share opened
   where no hint holds its record waits for it, to open `rootKey`. A junk key taken on trust
   buys nothing from R2, which refuses the read.
-- **The cache is addressed by the key.** An encrypted share's entries (bodies, routes, the
+- **The cache is addressed by the key.** A share's entries (bodies, routes, the
   docs index) sit under its cache tag, so a request without the key can't reach them
   whatever the code in front of the cache gets wrong. The cache still holds plaintext, as
   the Worker does while it serves: Cloudflare's runtime is inside the trust boundary either

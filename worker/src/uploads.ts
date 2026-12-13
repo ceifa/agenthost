@@ -6,7 +6,7 @@ import { LIMITS, MAX_FILE_BYTES, MAX_FILES, MAX_RECORD_BYTES, UPLOAD_EXPIRY_MS, 
 import { ownedShare, readJson, requireOwner, type AppContext } from "./auth";
 import { committedFiles, fileSsec, listAll, shareUsage, siteFileKey, sitePrefix, updateMeta, userUsage, RESERVED_FILE, type SiteMeta } from "./storage";
 import { clientIp, generateAccessKey, sanitizeSiteId, shareUrl, siteHost } from "./ids";
-import { encryptionConfigured, EncryptionUnavailableError, keyFields, keyMd5, ownerAccessKey, sealedFor, sseHeaders } from "./crypto";
+import { encryptionConfigured, EncryptionUnavailableError, keyFields, keyMd5, ownerAccessKey, ownerSealed, sealedForRoot, sseHeaders } from "./crypto";
 import { routeFilePath, safePath } from "./publish";
 import { signDirectUpload, type SignedUpload } from "./r2-signed";
 
@@ -54,13 +54,13 @@ export async function createUpload(c: AppContext): Promise<Response> {
   let refusal: Response | undefined;
   let key = "";
   const meta = await updateMeta(c.env.SITES, owner.username, id, async existing => {
-    // A new share is created here, under a key minted here.
     const minted = existing ? null : generateAccessKey();
     const meta: SiteMeta = existing ?? {
       generation: 0, createdAt: now, lastDeployAt: now, bytes: 0, fileCount: 0, public: false,
-      ...await keyFields(c.env, id, owner.user.tokenHash, minted!, minted!, false),
+      ...await keyFields(c.env, id, owner.user.tokenHash, minted!, minted!),
     };
-    key = minted ?? await ownerAccessKey(c.env, id, meta, owner.user.tokenHash);
+    const opened = minted ? { key: minted, sealed: await sealedForRoot(c.env, id, minted) } : await ownerSealed(c.env, id, meta, owner.user.tokenHash);
+    key = opened.key;
     // The upload replaces whatever is at `path`: a committed file or an earlier
     // reservation for the same path.
     const pending = { ...meta.pending };
@@ -83,7 +83,7 @@ export async function createUpload(c: AppContext): Promise<Response> {
       return null;
     }
     try {
-      const ssecKey = await fileSsec(await sealedFor(c.env, id, meta, key), fileKey);
+      const ssecKey = await fileSsec(opened.sealed, fileKey);
       upload = await signDirectUpload(c.env, fileKey, {
         bytes, contentType: contentType?.toLowerCase(), expiresIn: UPLOAD_URL_TTL_SECONDS, sse: sseHeaders(ssecKey),
       });
@@ -129,8 +129,7 @@ export async function completeUpload(c: AppContext): Promise<Response> {
   }
   // The signature already holds R2 to the key it was signed with; this catches
   // an object that reached the path any other way.
-  const shareKey = await ownerAccessKey(c.env, id, meta, owner.user.tokenHash);
-  const ssecKey = await fileSsec(await sealedFor(c.env, id, meta, shareKey), key);
+  const ssecKey = await fileSsec((await ownerSealed(c.env, id, meta, owner.user.tokenHash)).sealed, key);
   if (object.ssecKeyMd5 !== keyMd5(ssecKey)) {
     await c.env.SITES.delete(key);
     await updateMeta(c.env.SITES, owner.username, id, current => current && { ...current, pending: without(current) });

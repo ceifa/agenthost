@@ -7,7 +7,7 @@ import { AUTH_COOKIE_PREFIX, LEGACY_AUTH_COOKIE_PREFIX, CACHE_MAX_BYTES, RENDER_
 import { sha256Hex, clientIp, contentTypeFor, encodePath, shareUrl, siteHost } from "./ids";
 import { checkAccessKey, getCookies, PRIVATE_HEADERS, type KeyLogin } from "./auth";
 import { cacheSpace, committedFiles, getFile, getMeta, listAll, mapBounded, siteFileKey, sitePrefix, visitKey, type SiteMeta } from "./storage";
-import { guessSealed, keyMatches, sameSealed, sealedFor, type Sealed } from "./crypto";
+import { keyMatches, sameSealed, sealedFor, sealedForRoot, type Sealed } from "./crypto";
 import { renderDoc, homeDoc, loadDocIndexCached, readMarkdownSource, type LoadedDocIndex } from "./markdown";
 import { forgetHint, knownGen, readHint, trustedRecord, writeHint, type Gen, type Hint } from "./generation";
 import { shareWidget, liveScript, notFoundHtml, goneHtml, fileIndexHtml, STRIP_KEY_SCRIPT } from "./templates";
@@ -375,6 +375,15 @@ export async function handleSite(
   const reading = trusted ? null : readFresh();
   const cookieNames = [AUTH_COOKIE_PREFIX + siteId, LEGACY_AUTH_COOKIE_PREFIX + siteId];
   const offered = [url.searchParams.get("k") ?? "", ...getCookies(req, cookieNames)].filter(Boolean);
+  // A key is checked and opened against the same record by the head start, the
+  // verdict and the read: each derivation runs once per request.
+  const derived = new Map<string, Promise<unknown>>();
+  const once = <T>(id: string, derive: () => Promise<T>): Promise<T> => {
+    if (!derived.has(id)) derived.set(id, derive());
+    return derived.get(id) as Promise<T>;
+  };
+  const matches = (meta: SiteMeta, key: string) => once(`check\0${meta.keyCheck}\0${key}`, () => keyMatches(env, siteId, meta, key));
+  const opened = (meta: SiteMeta, key: string) => once(`open\0${meta.rootKey ?? ""}\0${key}`, () => sealedFor(env, siteId, meta, key));
   // Only for a request the share's last-seen record would let in: any at all
   // when it was open, else one offering the key that record recognises. That
   // costs an HMAC and no I/O. What it reads the files with comes
@@ -382,9 +391,9 @@ export async function handleSite(
   const promising = async (seen: Hint): Promise<Sealed | null> => {
     const meta = seen.meta;
     if (!meta || meta.tombstone) return null;
-    if (meta.public) return sealedFor(env, siteId, meta, meta.openKey!);
+    if (meta.public) return opened(meta, meta.openKey!);
     for (const key of offered) {
-      if (await keyMatches(env, siteId, meta, key)) return sealedFor(env, siteId, meta, key);
+      if (await matches(meta, key)) return opened(meta, key);
     }
     return null;
   };
@@ -395,7 +404,7 @@ export async function handleSite(
   // buy at all: R2 refuses to read them under a key that isn't the share's.
   const aheadSealed = !readable ? null : hint ? await promising(hint).catch(() => null)
     : offered.length > 0 && (await env.ACCESS_LIMITER.limit({ key: `${clientIp(req)}:ahead` })).success
-      ? await guessSealed(env, siteId, offered[0]!)
+      ? await sealedForRoot(env, siteId, offered[0]!)
       : null;
   if (aheadSealed) {
     let settle!: (g: number | null) => void;
@@ -437,7 +446,7 @@ export async function handleSite(
     if (meta.tombstone) return htmlResponse(goneHtml(), 410);
     if (meta.public) return { meta, key: null, login: null };
     const gate = await checkAccessKey(req, env, {
-      matches: key => keyMatches(env, siteId, meta, key), label: siteId, cookieNames, limiterKey: `${username}-${siteId}`, throttle: fresh,
+      matches: key => matches(meta, key), label: siteId, cookieNames, limiterKey: `${username}-${siteId}`, throttle: fresh,
     });
     if (gate instanceof Response) return gate;
     return typeof gate === "string" ? { meta, key: gate, login: null } : { meta, key: gate.key, login: gate };
@@ -466,7 +475,7 @@ export async function handleSite(
   const gated = key !== null;
   let sealed: Sealed;
   try {
-    sealed = await sealedFor(env, siteId, meta, gated ? key : meta.openKey!);
+    sealed = await opened(meta, gated ? key : meta.openKey!);
   } catch (error) {
     dropAhead();
     throw error;
@@ -526,7 +535,7 @@ export async function handleSite(
   if (!target) {
     dropBody();
     const custom = await getFile(env.SITES, siteFileKey(username, siteId, "404.html"), sealed);
-    if (custom && "body" in custom) return decorate(req.method === "HEAD" ? null : custom.body, { shareUrl: share, live, lastDeployAt: meta.lastDeployAt, stripKey, gated }, 404);
+    if (custom) return decorate(req.method === "HEAD" ? null : custom.body, { shareUrl: share, live, lastDeployAt: meta.lastDeployAt, stripKey, gated }, 404);
     return htmlResponse(notFoundHtml(), 404);
   }
 

@@ -13,7 +13,6 @@ import { llmsTxt } from "./llms";
 import { skillFile } from "./skill";
 import { completeUpload, createUpload } from "./uploads";
 
-// The share's key, opened for its owner, is what puts it in the link.
 async function describe(c: AppContext, owner: OwnerCtx, id: string, meta: SiteMeta) {
   const key = meta.public ? null : await ownerAccessKey(c.env, id, meta, owner.user.tokenHash);
   return {
@@ -93,7 +92,7 @@ app.post("/shares/:id/key", async (c) => {
     // The files stay encrypted under the root key, now sealed under the new
     // key: old links stop opening it, and nothing is rewritten.
     const root = await rootOf(c.env, id, current, await ownerAccessKey(c.env, id, current, owner.user.tokenHash));
-    return { ...withoutKeys(current), ...await keyFields(c.env, id, owner.user.tokenHash, accessKey, root, false), public: false };
+    return { ...withoutKeys(current), ...await keyFields(c.env, id, owner.user.tokenHash, accessKey, root), public: false };
   });
   if (!meta) return c.json({ error: "share not found" }, 404);
   return c.json(await describe(c, owner, id, meta));
@@ -148,7 +147,6 @@ app.patch("/account", async (c) => {
   if (refusal) return c.json({ error: refusal }, 403);
   return c.json({ username: owner.username, email });
 });
-
 
 app.get("/llms.txt", (c) =>
   c.body(llmsTxt(c.env.APEX_HOST, c.env.ABUSE_EMAIL), 200, { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=3600" }),

@@ -204,7 +204,7 @@ async function loadSummaryNav(env: Env, username: string, siteId: string, files:
   const summaryFile = files.find(isSummary);
   if (!summaryFile) return null;
   const obj = await getFile(env.SITES, sitePrefix(username, siteId) + summaryFile, sealed);
-  if (!obj || !("body" in obj)) return null;
+  if (!obj) return null;
   if (obj.size > RENDER_LIMITS.documentChars * 4) {
     await obj.body.cancel();
     return null;

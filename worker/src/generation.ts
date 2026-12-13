@@ -32,8 +32,6 @@ export const knownGen = (gen: number): Gen => ({ guess: gen, confirmed: Promise.
 
 export interface Hint {
   gen: number;
-  // Readable without a key, so worth starting on for a request that has none.
-  open: boolean;
   // The record itself and when it was read. Hints written before these carry
   // only the guess.
   meta?: SiteMeta;
@@ -42,7 +40,6 @@ export interface Hint {
 
 export const hintOf = (meta: SiteMeta): Hint => ({
   gen: meta.generation,
-  open: meta.public,
   meta,
   at: Date.now(),
 });

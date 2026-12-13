@@ -4,7 +4,8 @@
 import { vi } from "vitest";
 import type { Env } from "../src/env";
 import { createHmac } from "node:crypto";
-import { dekFor, fileKey, keyFields, keyMd5 } from "../src/crypto";
+import { keyFields, keyMd5, sealedForRoot } from "../src/crypto";
+import { fileSsec } from "../src/storage";
 import { sha256Hex } from "../src/ids";
 
 export const TEST_PEPPER = "11".repeat(32);
@@ -82,11 +83,10 @@ export function testBucket(pageSize = 1000) {
   // (`sites/{u}/{s}/{path}`) stored under that key.
   const share = async (record: string, value: Record<string, unknown>, key = "key", tokenHash?: string) => {
     const siteId = record.split("/")[2]!;
-    json(record, { ...value, ...await keyFields(env, siteId, tokenHash ?? await sha256Hex("owner"), key, key, value.public === true) });
+    json(record, { ...value, ...await keyFields(env, siteId, tokenHash ?? await sha256Hex("owner"), key, key), ...(value.public === true ? { openKey: key } : {}) });
   };
   const file = async (path: string, body: string, key = "key", httpMetadata?: R2HTTPMetadata) => {
-    const [, , siteId, ...rest] = path.split("/");
-    const ssecKey = await fileKey(await dekFor(env, siteId!, key), rest.join("/"));
+    const ssecKey = await fileSsec(await sealedForRoot(env, path.split("/")[2]!, key), path);
     records.set(path, { body, httpMetadata, ssecKeyMd5: keyMd5(ssecKey) });
   };
   return { bucket, records, get, head, put, list, del, json, share, file, env };

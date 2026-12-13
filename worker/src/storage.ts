@@ -42,8 +42,8 @@ export const userKey = (u: string) => `_users/${u}`;
 // the share record so a visit never races a publish's read-modify-write.
 export const visitKey = (u: string, s: string) => `_visits/${u}/${s}`;
 
-// Where a share's entries live in the edge caches. An encrypted share's carry a
-// tag only its key derives (crypto.ts cacheTag), so a request without the key
+// Where a share's entries live in the edge caches: under a tag only its key
+// derives (crypto.ts cacheTag), so a request without the key
 // cannot address them, whatever the code in front of the cache gets wrong.
 export const cacheSpace = (username: string, siteId: string, tag: string) => `${username}/${siteId}/${tag}`;
 
@@ -79,7 +79,8 @@ export function fileSsec(sealed: Sealed, key: string): Promise<string> {
   return fileKey(sealed.dek, key.split("/").slice(3).join("/"));
 }
 
-// A share file, read under its key.
+export function getFile(b: R2Bucket, key: string, sealed: Sealed, options?: Omit<R2GetOptions, "onlyIf">): Promise<R2ObjectBody | null>;
+export function getFile(b: R2Bucket, key: string, sealed: Sealed, options?: R2GetOptions): Promise<R2ObjectBody | R2Object | null>;
 export async function getFile(b: R2Bucket, key: string, sealed: Sealed, options?: R2GetOptions): Promise<R2ObjectBody | R2Object | null> {
   return b.get(key, { ...options, ssecKey: await fileSsec(sealed, key) });
 }

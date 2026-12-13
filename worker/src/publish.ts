@@ -14,7 +14,7 @@ import {
   shareUrl,
   clientIp,
 } from "./ids";
-import { EncryptionUnavailableError, dekFor, cacheTag, encryptionConfigured, keyFields, keyMatches, ownerAccessKey, sealedFor, type Sealed } from "./crypto";
+import { EncryptionUnavailableError, encryptionConfigured, keyFields, keyMatches, ownerAccessKey, ownerSealed, sealedForRoot } from "./crypto";
 import { verifyOwner } from "./auth";
 import { warmShare } from "./serve";
 import { parseTar, TarLimitError, type TarEntry } from "./tar";
@@ -305,9 +305,9 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
   // The files go to R2 already encrypted, so the key is settled before the
   // first byte: an existing share's, which its owner gets back, or a new one.
   const mintedKey = existingMeta ? null : generateAccessKey();
-  const sealed: Sealed = mintedKey
-    ? { dek: await dekFor(env, siteId, mintedKey), tag: await cacheTag(env, siteId, mintedKey) }
-    : await sealedFor(env, siteId, existingMeta!, await ownerAccessKey(env, siteId, existingMeta!, tokenHash));
+  const sealed = existingMeta
+    ? (await ownerSealed(env, siteId, existingMeta, tokenHash)).sealed
+    : await sealedForRoot(env, siteId, mintedKey!);
 
   const gate = new PutGate(PUT_CONCURRENCY);
   const writtenKeys = new Set<string>();
@@ -509,7 +509,7 @@ export async function handlePublish(req: Request, env: Env, rawId: string, file?
       // Another request created the share while this one streamed, under its
       // own key: the files written here are encrypted under one it doesn't have.
       if (current && mintedKey && !(await keyMatches(env, siteId, current, mintedKey))) throw new ShareRaceError();
-      const base = current ?? await keyFields(env, siteId, tokenHash, mintedKey!, mintedKey!, false);
+      const base = current ?? await keyFields(env, siteId, tokenHash, mintedKey!, mintedKey!);
       return {
         ...base,
         generation: (current?.generation ?? 0) + 1,

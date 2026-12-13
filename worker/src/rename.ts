@@ -3,8 +3,8 @@
 // inside the share, not the account.
 
 import type { Env } from "./env";
-import { ownerAccessKey, sealedFor, sseHeaders, type Sealed } from "./crypto";
-import { deleteKeys, fileSsec, getUser, listAll, mapBounded, updateUser, userKey, userSitesPrefix, type SiteMeta } from "./storage";
+import { ownerSealed, sseHeaders, type Sealed } from "./crypto";
+import { deleteKeys, fileSsec, getUser, listAll, listSitesPage, mapBounded, paginate, updateUser, userKey, userSitesPrefix } from "./storage";
 import { copyObject, s3Configured } from "./r2-signed";
 
 // Moves `from` to `to`, whose record must not exist. A failure takes back what
@@ -17,9 +17,9 @@ export async function renameAccount(env: Env, from: string, to: string): Promise
   // under it after its files have moved.
   await updateUser(env.SITES, from, current => current && { ...current, suspended: true });
 
-  const records = await listAll(env.SITES, `_sites/${from}/`);
-  const files = await listAll(env.SITES, userSitesPrefix(from));
-  const visits = await listAll(env.SITES, `_visits/${from}/`);
+  const [records, files, visits] = await Promise.all([
+    listAll(env.SITES, `_sites/${from}/`), listAll(env.SITES, userSitesPrefix(from)), listAll(env.SITES, `_visits/${from}/`),
+  ]);
   const moved = (key: string) => {
     const [root] = key.split("/", 1);
     return `${root}/${to}/${key.slice(`${root}/${from}/`.length)}`;
@@ -39,15 +39,11 @@ export async function renameAccount(env: Env, from: string, to: string): Promise
 }
 
 async function copyAll(env: Env, from: string, tokenHash: string, records: R2Object[], files: R2Object[], visits: R2Object[], moved: (key: string) => string): Promise<void> {
-  // Each share's files are read with its key, opened for the owner.
+  const shares = [];
+  for await (const share of paginate(cursor => listSitesPage(env.SITES, from, cursor))) shares.push(share);
   const sealedBy = new Map<string, Sealed>();
-  await mapBounded(records, async o => {
-    const record = await env.SITES.head(o.key);
-    const json = record?.customMetadata?.json;
-    if (!json) return;
-    const meta = JSON.parse(json) as SiteMeta;
-    const siteId = o.key.slice(`_sites/${from}/`.length);
-    sealedBy.set(siteId, await sealedFor(env, siteId, meta, await ownerAccessKey(env, siteId, meta, tokenHash)));
+  await mapBounded(shares, async ({ siteId, meta }) => {
+    sealedBy.set(siteId, (await ownerSealed(env, siteId, meta, tokenHash)).sealed);
   });
 
   await mapBounded(files, async o => {
